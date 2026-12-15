@@ -1,18 +1,27 @@
 # Annotation Translation Engine
 
-Run `python3 main.py` on macOS Tahoe with Python 3 and Apple Command Line Tools. Keep Terminal open while using the menu bar panel. The first build may take a minute.
+Live captions for one application's audio on macOS Tahoe 26. Requires Python 3, Apple Command Line Tools and a Mac that supports Apple's SpeechTranscriber. Run from the repository directory.
 
-### Position and contrast
+```sh
+python3 main.py
+```
 
-Drag anywhere on the panel, including the text. Use **EN ⇄ ES → Toggle click-through** to pass clicks to the browser. Toggle again to move the panel. **Cycle background opacity** changes the backing from 52% to 25%, then 85% and back. Text stays opaque. The menu also offers compact mode, recenter, hide and quit.
+Keep Terminal open. Python builds the Swift overlay and feeds it a scripted bilingual demo while idle.
 
-### Test app audio
+## Live transcript
 
-1. Start a non-sensitive audio clip in a dedicated app. The selection covers an entire application, potentially including other tabs.
-2. Select **EN ⇄ ES → Choose app for audio…** and select that app in the macOS picker. macOS may request screen and system audio access.
-3. Look for **● AUDIO** and a moving level meter. Pause playback to check for silence. The scripted demo is suspended during capture. There is no live transcription or translation yet.
-4. Use **● AUDIO → Stop audio** to return to demo mode. Hiding the panel does not stop capture. Quit ends the process.
+1. Play a non-sensitive spoken clip in a dedicated application. The picker selects an entire application, potentially including other tabs.
+2. Open **EN ⇄ ES** in the menu bar and select **English** (US) or **Español** (Mexico).
+3. Choose **Choose app for audio…** and select the playback application. Allow macOS capture access if prompted. The first use of each language may require an internet connection for Apple's speech model download. Start playback again once the overlay says **Listening…**.
+4. Watch the level indicator and rolling transcript. Partial captions can change as speech continues. If the meter stays quiet, verify playback and the selected app.
+5. Use **● AUDIO → Stop audio** to clear captions and return to the demo. Stop before changing language. Hiding the window keeps capture running.
 
-ScreenCaptureKit supplies application audio. The program registers only an audio output, disables microphone capture, computes peak levels in memory and does not save or transmit audio. No virtual driver is needed. Use approved sources only.
+Live mode transcribes one language at a time. Translation is only demonstrated by scripted examples. Verify names, numbers and meaning against the speaker. Only use authorized audio.
 
-Run `python3 -m unittest` to check Python rolling history and session isolation. The native picker, drag behavior and audio levels require an interactive Mac session to verify.
+## Controls and privacy
+
+Drag anywhere on the panel. Toggle click-through to interact with windows underneath. Cycle the background between 52%, 25% and 85% opacity. Text stays opaque. The menu also offers compact mode, recenter, hide and quit.
+
+ScreenCaptureKit supplies application audio with microphone capture disabled. Swift converts PCM to the speech model format and streams it to the on-device SpeechAnalyzer. The app does not write audio or captions to disk or send them to Python or a cloud transcription service.
+
+Run `python3 -m unittest` to check the Python demo history. Test live mode with recorded speech in both languages, checking partial updates, long sentences, stopping and restarting with a clean transcript.
