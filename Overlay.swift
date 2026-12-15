@@ -14,7 +14,7 @@ final class HistoryPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, event.modifierFlags.intersection([.option,.command,.control,.shift]) == .option,
-           let hud, hud.stream != nil, windowResponderIsNotEditing {
+           let hud, hud.showingCall, windowResponderIsNotEditing {
             switch event.keyCode {
             case 126: hud.previous()
             case 125: hud.next()
@@ -52,7 +52,7 @@ final class Line: NSView {
     override func mouseDown(with event: NSEvent) {
         window?.makeKey()
         window?.makeFirstResponder(nil)
-        if let index = hud?.lines.firstIndex(where: { $0 === self }) { hud?.jump(index) }
+        if let index = hud?.lines.firstIndex(where: { $0 === self }) { hud?.jump(index + (hud?.pageStart ?? 0)) }
     }
     let time = NSTextField(labelWithString: "")
     let left = NSTextField(wrappingLabelWithString: "")
@@ -85,7 +85,7 @@ final class Line: NSView {
         time.stringValue = String(format: "%02d:%02d", seconds/60, seconds%60) + (p.star ? " ★" : "")
         time.textColor = p.star ? .systemYellow : .systemMint
         layer?.backgroundColor = selected ? NSColor.white.withAlphaComponent(0.16).cgColor : nil
-        if id != p.id { left.attributedStringValue = Self.mark(p.words) }
+        if id != p.id { left.attributedStringValue = Self.mark(([p.words] + p.alternatives.map { "Earlier: " + $0 }).joined(separator: "\n")) }
         if id != p.id || translated != p.translated {
             right.attributedStringValue = Self.mark(p.translated ?? "…")
         }
@@ -106,13 +106,49 @@ final class Line: NSView {
 
 extension HUD {
     @objc func resetCall() {
-        if stream != nil && audioItem.isEnabled { chooseAudio() }
-        else if stream != nil { resetRequested = true }
-        else if stream == nil { resetAudio() }
+        let current = stream
+        let needsStop = !preparing && current != nil
+        if let stopping {
+            guard audioItem.isEnabled else { return }
+            resetAudio()
+            confirmStop(stopping)
+            return
+        }
+        resetAudio()
+        if needsStop, let current { confirmStop(current) }
+    }
+
+    func confirmStop(_ source: SCStream) {
+        stopping = source
+        audioItem.isEnabled = false
+        item.button?.title = "Stopping…"
+        source.stopCapture { error in
+            DispatchQueue.main.async {
+                guard self.stopping === source else { return }
+                self.audioItem.isEnabled = true
+                if error != nil {
+                    self.audioItem.title = "Retry stop • quit if unsuccessful"
+                    self.item.button?.title = "⚠ STOP FAILED"
+                } else {
+                    self.stopping = nil
+                    self.idleStatus()
+                }
+            }
+        }
+    }
+
+    func idleStatus() {
+        audioItem.title = reviewing ? "Resume same call…" : "Choose app for audio…"
+        item.button?.title = reviewing ? "Review • paused" : "EN ⇄ ES"
     }
     var position: Int {
         guard let anchor else { return timeline.phrases.count-1 }
-        return timeline.phrases.lastIndex { $0.start <= anchor } ?? 0
+        var lo = 0, hi = timeline.phrases.count
+        while lo < hi {
+            let mid = (lo+hi)/2
+            if timeline.phrases[mid].start <= anchor { lo = mid+1 } else { hi = mid }
+        }
+        return max(0,lo-1)
     }
     func pauseReview() {
         if anchor == nil { anchor = timeline.phrases.last?.start }
@@ -120,8 +156,8 @@ extension HUD {
     func trackScroll() {
         guard anchor != nil else { return }
         let rect = history.documentVisibleRect
-        if let index = lines.firstIndex(where: { $0.frame.maxY > rect.minY }), timeline.phrases.indices.contains(index) {
-            anchor = timeline.phrases[index].start
+        if let index = lines.firstIndex(where: { $0.frame.maxY > rect.minY }), timeline.phrases.indices.contains(index+pageStart) {
+            anchor = timeline.phrases[index+pageStart].start
         }
         refreshHistory()
     }
@@ -130,7 +166,8 @@ extension HUD {
         anchor = timeline.phrases[index].start
         if compact { compact = false; render() }
         refreshHistory()
-        history.contentView.scroll(to: NSPoint(x:0,y:lines[index].frame.minY))
+        guard lines.indices.contains(index-pageStart) else { return }
+        history.contentView.scroll(to: NSPoint(x:0,y:lines[index-pageStart].frame.minY))
         history.reflectScrolledClipView(history.contentView)
     }
     @objc func previous() { jump(max(0,position-1)) }
@@ -147,7 +184,7 @@ extension HUD {
         if let index = marked.first(where: { $0 > position }) ?? marked.first { jump(index) } else { NSSound.beep() }
     }
     @objc func find() {
-        guard stream != nil else { return }
+        guard showingCall else { return }
         compact = false
         panel.ignoresMouseEvents = false
         render()
@@ -158,10 +195,11 @@ extension HUD {
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { live(); return }
         let entries = timeline.phrases
+        let selected = position
         for offset in 1...max(1,entries.count) where !entries.isEmpty {
-            let index = (position+offset) % entries.count
+            let index = (selected+offset) % entries.count
             let p = entries[index]
-            if p.words.localizedCaseInsensitiveContains(query) || (p.translated ?? "").localizedCaseInsensitiveContains(query) {
+            if p.alternatives.contains(where: { $0.localizedCaseInsensitiveContains(query) }) || p.words.localizedCaseInsensitiveContains(query) || (p.translated ?? "").localizedCaseInsensitiveContains(query) {
                 jump(index)
                 return
             }
@@ -169,25 +207,44 @@ extension HUD {
         NSSound.beep()
     }
     func refreshHistory() {
-        guard !compact, stream != nil, history.contentSize.width > 120 else { return }
+        guard !compact, showingCall, history.contentSize.width > 120 else { return }
         let phrases = timeline.phrases
         let width = history.contentSize.width
         let oldY = history.documentVisibleRect.minY
         let oldTop = lines.firstIndex { $0.frame.maxY > oldY }
         let offset = oldTop.map { oldY-lines[$0].frame.minY } ?? 0
-        while lines.count > phrases.count { lines.removeLast().removeFromSuperview() }
         let selected = anchor == nil ? -1 : position
+        let oldStart = pageStart
+        let focus = selected < 0 ? phrases.count-1 : selected
+        let window = timeline.window(around: focus)
+        pageStart = window.lowerBound
+        let shift = pageStart-oldStart
+        if shift != 0 && !lines.isEmpty {
+            let count = min(abs(shift),lines.count)
+            if shift > 0 {
+                lines.prefix(count).forEach { $0.removeFromSuperview() }
+                lines.removeFirst(count)
+            } else {
+                for _ in 0..<count {
+                    let row = Line()
+                    row.hud = self
+                    lines.insert(row, at:0)
+                    rows.addSubview(row)
+                }
+            }
+        }
+        while lines.count > window.count { lines.removeLast().removeFromSuperview() }
         var y: CGFloat = 0
-        for (i,p) in phrases.enumerated() {
+        for (i,p) in phrases[window].enumerated() {
             if i == lines.count { let row = Line(); row.hud = self; lines.append(row); rows.addSubview(row) }
             let row = lines[i]
-            if row.id != p.id || row.translated != p.translated || row.frame.width != width || row.frame.minY != y || i == selected || row.layer?.backgroundColor != nil || row.time.stringValue.contains("★") != p.star {
-                row.configure(p,width:width,y:y,selected:i == selected)
+            if row.id != p.id || row.translated != p.translated || row.frame.width != width || row.frame.minY != y || i+pageStart == selected || row.layer?.backgroundColor != nil || row.time.stringValue.contains("★") != p.star {
+                row.configure(p,width:width,y:y,selected:i+pageStart == selected)
             }
             y = row.frame.maxY
         }
         rows.frame.size = NSSize(width: width,height: max(y,history.contentSize.height))
-        let target = anchor == nil ? y-history.contentSize.height : oldTop.flatMap { lines.indices.contains($0) ? lines[$0].frame.minY+offset : nil } ?? oldY
+        let target = anchor == nil ? y-history.contentSize.height : oldTop.flatMap { lines.indices.contains($0-shift) ? lines[$0-shift].frame.minY+offset : nil } ?? oldY
         history.contentView.scroll(to: NSPoint(x:0,y:max(0,target)))
         history.reflectScrolledClipView(history.contentView)
         follow.title = anchor == nil ? "Live" : "↓ Live · \(max(0, phrases.count-1-selected)) newer"
@@ -195,6 +252,7 @@ extension HUD {
 }
 
 struct Phrase {
+    var alternatives = [String]()
     var star = false
     let id = UUID()
     let start: Double
@@ -209,26 +267,78 @@ struct Phrase {
 
 struct Timeline {
     var phrases = [Phrase]()
-    // The decoders may split the same stretch of audio differently.
+    private var maxEnds = [Double]()
+    private(set) var replaced = [UUID]()
+    func window(around index: Int) -> Range<Int> {
+        let start = max(0, min(index-16, phrases.count-32))
+        return start..<min(start+32, phrases.count)
+    }
+    var resumeOffset: Double { maxEnds.last ?? 0 }
+
+    // Find the first interval that could intersect the incoming audio.
+    func lowerBound(_ time: Double) -> Int {
+        var lo = 0, hi = maxEnds.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if maxEnds[mid] <= time { lo = mid+1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    func index(of phrase: Phrase) -> Int? {
+        var i = lowerBound(phrase.start)
+        while i < phrases.count && phrases[i].start <= phrase.start {
+            if phrases[i].id == phrase.id { return i }
+            i += 1
+        }
+        return nil
+    }
+
     mutating func insert(_ next: Phrase) -> Bool {
-        guard !next.words.isEmpty, next.end > next.start,
-              next.end >= (phrases.last?.end ?? 0) - 30 else { return false }
-        let overlaps = phrases.filter {
-            let shared = min($0.end, next.end) - max($0.start, next.start)
-            return shared > 0.5 * min($0.end - $0.start, next.end - next.start)
-        }
-        for old in overlaps {
-            if old.language == next.language {
-                if old.final && !next.final { return false }
-            } else {
-                if old.final && !next.final { return false }
-                if old.final == next.final && old.confidence + 0.025 >= next.confidence { return false }
-            }
-        }
-        phrases.removeAll { p in overlaps.contains { $0.id == p.id } }
+        replaced.removeAll(keepingCapacity: true)
+        guard !next.words.isEmpty, next.start.isFinite, next.end.isFinite, next.start >= 0,
+              next.end > next.start else { return false }
+        let first = lowerBound(next.start)
+        var remove = [Int]()
         var replacement = next
-        replacement.star = overlaps.contains { $0.star }
-        phrases.insert(replacement, at: phrases.lastIndex { $0.start <= next.start }.map { $0+1 } ?? 0)
+        for i in first..<phrases.count {
+            let old = phrases[i]
+            if old.start >= next.end { break }
+            let shared = min(old.end,next.end) - max(old.start,next.start)
+            let shorter = min(old.end-old.start,next.end-next.start)
+            guard shared > shorter * 0.5 else { continue }
+            let coverage = shared / max(old.end-old.start,next.end-next.start)
+            if old.final && !next.final { return false }
+            if (old.final || old.language != next.language) && coverage < 0.85 {
+                // Different segmentation is not evidence that a whole phrase was wrong.
+                if next.start >= old.start && next.end <= old.end { return false }
+                continue
+            }
+            if old.language != next.language {
+                if coverage < 0.8 && !next.final { return false }
+                if old.final == next.final {
+                    let margin = min(old.words.count, next.words.count) < 6 ? 0.15 : 0.08
+                    if next.confidence < old.confidence + margin { return false }
+                }
+            }
+            if old.final {
+                if old.words == next.words && old.language == next.language { return false }
+                replacement.alternatives += old.alternatives + [old.words]
+            }
+            replacement.star = replacement.star || old.star
+            remove.append(i)
+        }
+        for i in remove.reversed() {
+            replaced.append(phrases.remove(at:i).id)
+            maxEnds.remove(at:i)
+        }
+        var index = first
+        while index < phrases.count && phrases[index].start <= next.start { index += 1 }
+        phrases.insert(replacement, at:index)
+        maxEnds.insert(0, at:index)
+        for i in first..<phrases.count {
+            maxEnds[i] = max(i == 0 ? 0 : maxEnds[i-1], phrases[i].end)
+        }
         return true
     }
 }
@@ -236,7 +346,7 @@ struct Timeline {
 extension HUD {
     @MainActor func receive(_ phrase: Phrase) {
         guard timeline.insert(phrase) else { return }
-        for id in Array(jobs.keys) where !timeline.phrases.contains(where: { $0.id == id }) {
+        for id in timeline.replaced {
             jobs.removeValue(forKey: id)?.cancel()
         }
         updateCaption()
@@ -249,12 +359,15 @@ extension HUD {
                     installedSource: Locale.Language(identifier: phrase.language),
                     target: Locale.Language(identifier: phrase.target))
                 sessions[phrase.language] = session
+                let started = ProcessInfo.processInfo.systemUptime
                 let response = try await session.translate(phrase.words)
-                guard let i = timeline.phrases.firstIndex(where: { $0.id == phrase.id }) else { return }
+                try Task.checkCancellation()
+                latency.title = "Last translation • " + String(Int((ProcessInfo.processInfo.systemUptime-started)*1000)) + " ms"
+                guard let i = timeline.index(of: phrase) else { return }
                 timeline.phrases[i].translated = response.targetText
                 updateCaption()
             } catch {
-                guard !Task.isCancelled, let i = timeline.phrases.firstIndex(where: { $0.id == phrase.id }) else { return }
+                guard !Task.isCancelled, let i = timeline.index(of: phrase) else { return }
                 timeline.phrases[i].translated = "Translation unavailable. Check offline English and Spanish downloads."
                 updateCaption()
             }
@@ -278,6 +391,8 @@ final class SpeechFeed: NSObject, SCStreamOutput {
     let input: [AsyncStream<AnalyzerInput>.Continuation]
     var converter: AVAudioConverter?
     var lastLevel = 0.0
+    var fedSeconds = 0.0
+    var progress: ((Double) -> Void)?
     var peak: Float = 0
     let level: (Result<Int, CaptionError>) -> Void
     init(format: AVAudioFormat, input: [AsyncStream<AnalyzerInput>.Continuation], level: @escaping (Result<Int, CaptionError>) -> Void) {
@@ -319,7 +434,9 @@ final class SpeechFeed: NSObject, SCStreamOutput {
                 for i in 0..<Int(pcm.frameLength) { peak = max(peak, abs(samples[i])) }
             }
             let now = ProcessInfo.processInfo.systemUptime
+            fedSeconds += Double(pcm.frameLength) / pcm.format.sampleRate
             if now - lastLevel > 0.15 {
+                progress?(fedSeconds)
                 level(.success(Int(min(1, sqrt(peak)) * 20)))
                 peak = 0
                 lastLevel = now
@@ -348,6 +465,7 @@ extension HUD {
         audioItem.isEnabled = true
         setup = Task { @MainActor in
             do {
+                let offset = timeline.resumeOffset
                 var decoders = [(String, SpeechTranscriber)]()
                 for id in localeID == "Auto" ? ["en-US", "es-MX"] : [localeID] {
                     guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: id)) else { throw CaptionError.unavailable }
@@ -371,9 +489,13 @@ extension HUD {
                         do {
                             for try await result in speech.results {
                                 guard stream === source else { return }
+                                let behind = max(0, audioSeconds-result.range.end.seconds)
+                                if behind.isFinite && behind < 86400 {
+                                    speechLag.title = "Speech lag estimate • " + String(Int(behind * 1000)) + " ms"
+                                }
                                 let scores = result.text.runs.compactMap { $0.transcriptionConfidence }.map { Double($0) }
                                 let score = scores.reduce(0, +) / Double(max(1, scores.count))
-                                receive(Phrase(start: result.range.start.seconds, end: result.range.end.seconds,
+                                receive(Phrase(start: offset + result.range.start.seconds, end: offset + result.range.end.seconds,
                                     language: language, words: String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines),
                                     confidence: score, final: result.isFinal))
                             }
@@ -393,29 +515,41 @@ extension HUD {
                         }
                     }
                 }
+                output.progress = { [weak self, weak source] seconds in
+                    DispatchQueue.main.async {
+                        guard let self, let source, self.stream === source else { return }
+                        self.audioSeconds = seconds
+                    }
+                }
                 feed = output
                 try source.addStreamOutput(output, type: .audio, sampleHandlerQueue: queue)
                 audioItem.isEnabled = false
                 preparing = false
                 try await source.startCapture()
-                guard stream === source else { return }
+                guard stream === source else {
+                    try? await source.stopCapture()
+                    return
+                }
+                captureActive = true
                 audioItem.title = "Stop audio"
                 audioItem.isEnabled = true
-                if resetRequested { chooseAudio(); return }
-                if timeline.phrases.isEmpty { caption.stringValue = "Listening…" }
+
+                if timeline.phrases.isEmpty { caption.stringValue = "Listening…" } else { updateCaption() }
             } catch { fail(source, error) }
         }
     }
 
     func fail(_ source: SCStream, _ error: Error) {
         guard stream === source else { return }
-        source.stopCapture { _ in }
-        resetAudio(error.localizedDescription)
+        let wasActive = captureActive
+        resetAudio(preserve: true)
+        if wasActive { confirmStop(source) }
+        showError(error.localizedDescription)
     }
 
     func updateCaption() {
         guard let last = timeline.phrases.last else { return }
-        direction.stringValue = localeID + "   /   " + last.language.uppercased() + " → " + last.target.uppercased()
+        direction.stringValue = (reviewing ? "PAUSED" : (last.final ? localeID : "Draft")) + "   /   " + last.language.uppercased() + " → " + last.target.uppercased()
         refreshHistory()
         let recent = timeline.phrases.suffix(1)
         fit(recent.map { $0.words }.joined(separator: "  •  "), into: caption)
@@ -450,20 +584,8 @@ final class DragSurface: NSView {
 
 extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
     @objc func chooseAudio() {
-        if let current = stream {
-            audioItem.isEnabled = false
-            if preparing { resetAudio(); return }
-            current.stopCapture { error in
-                DispatchQueue.main.async {
-                    guard self.stream === current else { return }
-                    if error != nil {
-                        self.audioItem.isEnabled = true
-                        self.meter.stringValue = "STOP FAILED • Quit to stop"
-                    } else { self.resetAudio() }
-                }
-            }
-            return
-        }
+        if let stopping { confirmStop(stopping); return }
+        if stream != nil { resetCall(); return }
         audioItem.isEnabled = false
         languages.forEach { $0.isEnabled = false }
         let picker = SCContentSharingPicker.shared
@@ -475,9 +597,9 @@ extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
         picker.present()
     }
 
-    func resetAudio(_ message: String = "") {
-        resetRequested = false
+    func resetAudio(_ message: String = "", preserve: Bool = false) {
         stream = nil
+        captureActive = false
         preparing = false
         setup?.cancel()
         results.forEach { $0.cancel() }
@@ -497,17 +619,30 @@ extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
         lines.removeAll()
         rows.frame = .zero
         meter.stringValue = ""
-        timeline = Timeline()
+        if !preserve {
+            timeline = Timeline()
+            latency.title = "Last translation • —"
+        } else {
+            for i in timeline.phrases.indices where timeline.phrases[i].translated == nil {
+                timeline.phrases[i].translated = "Translation interrupted"
+            }
+        }
+        audioSeconds = 0
+        speechLag.title = "Speech lag estimate • —"
+        pageStart = 0
         translation.stringValue = ""
         direction.stringValue = ""
         caption.stringValue = ""
         languages.forEach { $0.isEnabled = true }
         SCContentSharingPicker.shared.isActive = false
-        audioItem.title = "Choose app for audio…"
         audioItem.isEnabled = true
-        item.button?.title = "EN ⇄ ES"
+        idleStatus()
         pairs.removeAll()
         render()
+        if !message.isEmpty { showError(message) }
+    }
+
+    func showError(_ message: String) {
         if !message.isEmpty {
             let alert = NSAlert()
             alert.messageText = message
@@ -516,14 +651,15 @@ extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
     }
 
     func contentSharingPicker(_ picker: SCContentSharingPicker, didCancelFor stream: SCStream?) {
-        DispatchQueue.main.async { if self.stream == nil { self.resetAudio() } }
+        DispatchQueue.main.async { if self.stream == nil && self.stopping == nil { self.resetAudio(preserve: true) } }
     }
     func contentSharingPickerStartDidFailWithError(_ error: Error) {
-        DispatchQueue.main.async { if self.stream == nil { self.resetAudio(error.localizedDescription) } }
+        DispatchQueue.main.async { if self.stream == nil && self.stopping == nil { self.resetAudio(error.localizedDescription, preserve: true) } }
     }
     func contentSharingPicker(_ picker: SCContentSharingPicker, didUpdateWith filter: SCContentFilter, for stream: SCStream?) {
         DispatchQueue.main.async {
-            guard self.stream == nil, picker.isActive else { return }
+            guard self.stream == nil, self.stopping == nil, picker.isActive else { return }
+            self.audioItem.title = "Preparing…"
             let config = SCStreamConfiguration()
             config.capturesAudio = true
             config.captureMicrophone = false
@@ -544,7 +680,7 @@ extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
     }
     func stream(_ source: SCStream, didStopWithError error: Error) {
         DispatchQueue.main.async {
-            if self.stream === source { self.resetAudio(error.localizedDescription) }
+            if self.stream === source { self.resetAudio(error.localizedDescription, preserve: true) }
         }
     }
 
@@ -568,7 +704,14 @@ class HUD: NSObject {
     let queue = DispatchQueue(label: "audio")
     var localeID = "Auto"
     var languages = [NSMenuItem]()
-    var resetRequested = false
+    var audioSeconds = 0.0
+    let speechLag = NSMenuItem(title:"Speech lag estimate • —", action:nil, keyEquivalent:"")
+    let latency = NSMenuItem(title:"Last translation • —", action:nil, keyEquivalent:"")
+    var captureActive = false
+    var stopping: SCStream?
+    var reviewing: Bool { stream == nil && !timeline.phrases.isEmpty }
+    var showingCall: Bool { stream != nil || reviewing }
+    var pageStart = 0
     var hasCaptured = false
     var preparing = false
     var setup: Task<Void, Never>?
@@ -631,6 +774,10 @@ class HUD: NSObject {
         for (title, action) in [("Previous phrase   ⌥↑",#selector(previous)),("Next phrase   ⌥↓",#selector(next)),("Pause / resume history   ⌥Space",#selector(freeze)),("Return to live   ⌥L",#selector(live)),("Toggle bookmark   ⌥B",#selector(bookmark)),("Next bookmark",#selector(nextStar)),("Search call   ⌥F",#selector(find))] {
             menu.addItem(withTitle:title,action:action,keyEquivalent:"").target = self
         }
+        speechLag.isEnabled = false
+        menu.addItem(speechLag)
+        latency.isEnabled = false
+        menu.addItem(latency)
         item.menu = menu
         render()
         center()
@@ -658,7 +805,7 @@ class HUD: NSObject {
 
     func render() {
         let w = min(880, (NSScreen.main?.visibleFrame.width ?? 900) - 32)
-        let h: CGFloat = compact || (hasCaptured && stream == nil) ? 112 : (stream == nil ? 218 : 340)
+        let h: CGFloat = compact || (hasCaptured && !showingCall) ? 112 : (showingCall ? 340 : 218)
         let origin = panel.frame.origin
         panel.setContentSize(NSSize(width: w, height: h))
         if let screen = panel.screen?.visibleFrame {
@@ -676,7 +823,7 @@ class HUD: NSObject {
             field.frame = NSRect(x: x, y: y, width: w/2 - 36, height: header ? 20 : 46)
             view.addSubview(field)
         }
-        if stream != nil {
+        if showingCall {
             if !compact {
                 history.frame = NSRect(x: 14,y: 116,width: w-28,height: h-164)
                 view.addSubview(history)
