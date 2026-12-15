@@ -87,11 +87,7 @@ final class Line: NSView {
         layer?.backgroundColor = selected ? NSColor.white.withAlphaComponent(0.16).cgColor : nil
         if id != p.id || translated != p.translated {
             let original = ([p.words] + p.alternatives.map { "Earlier: " + $0 }).joined(separator: "\n")
-            let source = NSMutableAttributedString(attributedString: Self.mark(original))
-            if !p.uncertain.isEmpty {
-                source.append(Self.notice("Uncertain: " + p.uncertain.joined(separator: " · ")))
-            }
-            left.attributedStringValue = source
+            left.attributedStringValue = Self.mark(original)
             let target = NSMutableAttributedString(attributedString: Self.mark(p.translated ?? "…"))
             if !p.warnings.isEmpty { target.append(Self.notice("Check " + p.warnings.joined(separator:", "))) }
             right.attributedStringValue = target
@@ -288,13 +284,12 @@ struct Phrase {
     var translated: String?
     var target: String { language == "en" ? "es" : "en" }
     static let threshold = 0.70
-    var uncertain = [String]()
     var hasScore = true
     private(set) var checks = [String]()
     var warnings: [String] {
         var tags = checks
         if !hasScore { tags.insert("unscored", at: 0) }
-        else if confidence < Self.threshold || !uncertain.isEmpty { tags.insert("speech", at: 0) }
+        else if confidence < Self.threshold { tags.insert("speech", at: 0) }
         return tags
     }
     mutating func setTranslation(_ text: String?, failure: String = "Translation unavailable. Check offline English and Spanish downloads.") {
@@ -586,14 +581,9 @@ extension HUD {
                                 }
                                 let scores = result.text.runs.compactMap { $0.transcriptionConfidence }.map { Double($0) }
                                 let score = scores.reduce(0, +) / Double(max(1, scores.count))
-                                let weakWords = result.text.runs.compactMap { run -> String? in
-                                    guard let confidence = run.transcriptionConfidence, Double(confidence) < Phrase.threshold else { return nil }
-                                    let text = String(result.text[run.range].characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                                    return text.rangeOfCharacter(from: .alphanumerics) == nil ? nil : text
-                                }
                                 receive(Phrase(start: offset + result.range.start.seconds, end: offset + result.range.end.seconds,
                                     language: language, words: String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines),
-                                    confidence: score, final: result.isFinal, uncertain:weakWords, hasScore:!scores.isEmpty))
+                                    confidence: score, final: result.isFinal, hasScore:!scores.isEmpty))
                             }
                             if stream === source { fail(source, CaptionError.unavailable) }
                         } catch { fail(source, error) }
