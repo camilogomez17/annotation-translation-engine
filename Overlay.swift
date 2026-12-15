@@ -85,9 +85,16 @@ final class Line: NSView {
         time.stringValue = String(format: "%02d:%02d", seconds/60, seconds%60) + (p.star ? " ★" : "")
         time.textColor = p.star ? .systemYellow : .systemMint
         layer?.backgroundColor = selected ? NSColor.white.withAlphaComponent(0.16).cgColor : nil
-        if id != p.id { left.attributedStringValue = Self.mark(([p.words] + p.alternatives.map { "Earlier: " + $0 }).joined(separator: "\n")) }
         if id != p.id || translated != p.translated {
-            right.attributedStringValue = Self.mark(p.translated ?? "…")
+            let original = ([p.words] + p.alternatives.map { "Earlier: " + $0 }).joined(separator: "\n")
+            let source = NSMutableAttributedString(attributedString: Self.mark(original))
+            if !p.uncertain.isEmpty {
+                source.append(Self.notice("Uncertain: " + p.uncertain.joined(separator: " · ")))
+            }
+            left.attributedStringValue = source
+            let target = NSMutableAttributedString(attributedString: Self.mark(p.translated ?? "…"))
+            if !p.warnings.isEmpty { target.append(Self.notice("Check " + p.warnings.joined(separator:", "))) }
+            right.attributedStringValue = target
         }
         id = p.id
         translated = p.translated
@@ -97,6 +104,9 @@ final class Line: NSView {
         time.frame = NSRect(x: 4,y: h-10,width: 72,height: 18)
         left.frame = NSRect(x: 76,y: 7,width: col,height: h)
         right.frame = NSRect(x: 88+col,y: 7,width: col,height: h)
+    }
+    static func notice(_ text: String) -> NSAttributedString {
+        NSAttributedString(string:"\n⚠ " + text, attributes:[.font:NSFont.systemFont(ofSize:13,weight:.semibold),.foregroundColor:NSColor.systemOrange])
     }
     private func rowHeight(_ a: NSTextField, _ b: NSTextField, width: CGFloat) -> CGFloat {
         let size = NSSize(width: width,height: 100000)
@@ -178,6 +188,20 @@ extension HUD {
         guard timeline.phrases.indices.contains(position) else { return }
         timeline.phrases[position].star.toggle()
         refreshHistory()
+    }
+    @objc func nextWarning() {
+        let entries = timeline.phrases
+        guard !entries.isEmpty else { NSSound.beep(); return }
+        let current = position
+        for step in 1...entries.count {
+            let index = (current + step) % entries.count
+            if !entries[index].warnings.isEmpty {
+                if !panel.isVisible { panel.orderFrontRegardless() }
+                jump(index)
+                return
+            }
+        }
+        NSSound.beep()
     }
     @objc func nextStar() {
         let marked = timeline.phrases.indices.filter { timeline.phrases[$0].star }
@@ -263,8 +287,75 @@ struct Phrase {
     let final: Bool
     var translated: String?
     var target: String { language == "en" ? "es" : "en" }
+    static let threshold = 0.70
+    var uncertain = [String]()
+    var hasScore = true
+    private(set) var checks = [String]()
+    var warnings: [String] {
+        var tags = checks
+        if !hasScore { tags.insert("unscored", at: 0) }
+        else if confidence < Self.threshold || !uncertain.isEmpty { tags.insert("speech", at: 0) }
+        return tags
+    }
+    mutating func setTranslation(_ text: String?, failure: String = "Translation unavailable. Check offline English and Spanish downloads.") {
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            translated = failure
+            checks = ["translation unavailable"]
+            return
+        }
+        translated = text
+        checks = Comparison.flags(words, text)
+    }
 }
 
+// Compare visible tokens conservatively. These are review cues, not semantic validation.
+enum Comparison {
+    static let amount = try! NSRegularExpression(pattern: #"(?i)(?<!\d)([+−-]?(?:\d+(?:[.,]\d+)*|[.,]\d+))\s*(%|(?:mcg|[µμ]g|microgram(?:o)?s?|mg|miligram(?:o)?s?|milligrams?|kg|kilogram(?:o)?s?|g|gram(?:o)?s?|ml|mililitros?|millilit(?:er|re)s?|l|litros?|lit(?:er|re)s?|units?|unidades|unidad|tablets?|tabletas?|pastillas?|pills?|capsules?|cápsulas?|hours?|horas?|minutos?|minutes?|days?|días?|weeks?|semanas?|months?|meses|mes|years?|años?)\b)?"#)
+    static let negative = try! NSRegularExpression(pattern: #"(?i)\b(?:no|not|never|none|nothing|neither|without|cannot|denies|denied|negative|nunca|jamás|sin|ningún|ningun[oa]s?|nada|niega|negó|negativ[oa]s?|\p{L}+n['’]t)\b"#)
+    static let groups = [
+        "mcg µg μg microgram micrograms microgramo microgramos",
+        "mg milligram milligrams miligramo miligramos",
+        "kg kilogram kilograms kilogramo kilogramos",
+        "g gram grams gramo gramos", "ml milliliter milliliters millilitre millilitres mililitro mililitros",
+        "l liter liters litre litres litro litros", "unit units unidad unidades",
+        "tablet tablets tableta tabletas pill pills pastilla pastillas", "capsule capsules cápsula cápsulas",
+        "hour hours hora horas", "minute minutes minuto minutos", "day days día días",
+        "week weeks semana semanas", "month months mes meses", "year years año años"
+    ]
+    static let aliases: [String:String] = {
+        var table = [String:String]()
+        for group in groups {
+            let tokens = group.components(separatedBy: " ")
+            for word in tokens { table[word] = tokens[0] }
+        }
+        return table
+    }()
+    static func extract(_ text: String) -> ([String], [String], Bool) {
+        let string = text as NSString
+        let range = NSRange(location:0,length:string.length)
+        var values = [String](), units = [String]()
+        for match in amount.matches(in: text, range: range) {
+            var value = string.substring(with: match.range(at:1)).replacingOccurrences(of:"−",with:"-")
+            // Leave ambiguous thousands separators intact.
+            let parts = value.split(separator:",")
+            if parts.count == 2 && parts[1].count < 3 { value = value.replacingOccurrences(of:",",with:".") }
+            let unitRange = match.range(at:2)
+            let raw = unitRange.location == NSNotFound ? "" : string.substring(with:unitRange).lowercased()
+            values.append(value)
+            units.append(aliases[raw] ?? raw)
+        }
+        return (values, units, negative.firstMatch(in:text,range:range) != nil)
+    }
+    static func flags(_ original: String, _ translation: String) -> [String] {
+        let a = extract(original), b = extract(translation)
+        var flags = [String]()
+        if a.0 != b.0 { flags.append("numbers") }
+        if a.1 != b.1 && (a.1+b.1).contains(where: { !$0.isEmpty }) { flags.append("units") }
+        if a.2 != b.2 { flags.append("negation") }
+        return flags
+    }
+
+}
 struct Timeline {
     var phrases = [Phrase]()
     private var maxEnds = [Double]()
@@ -364,11 +455,11 @@ extension HUD {
                 try Task.checkCancellation()
                 latency.title = "Last translation • " + String(Int((ProcessInfo.processInfo.systemUptime-started)*1000)) + " ms"
                 guard let i = timeline.index(of: phrase) else { return }
-                timeline.phrases[i].translated = response.targetText
+                timeline.phrases[i].setTranslation(response.targetText)
                 updateCaption()
             } catch {
                 guard !Task.isCancelled, let i = timeline.index(of: phrase) else { return }
-                timeline.phrases[i].translated = "Translation unavailable. Check offline English and Spanish downloads."
+                timeline.phrases[i].setTranslation(nil)
                 updateCaption()
             }
         }
@@ -495,9 +586,14 @@ extension HUD {
                                 }
                                 let scores = result.text.runs.compactMap { $0.transcriptionConfidence }.map { Double($0) }
                                 let score = scores.reduce(0, +) / Double(max(1, scores.count))
+                                let weakWords = result.text.runs.compactMap { run -> String? in
+                                    guard let confidence = run.transcriptionConfidence, Double(confidence) < Phrase.threshold else { return nil }
+                                    let text = String(result.text[run.range].characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                                    return text.rangeOfCharacter(from: .alphanumerics) == nil ? nil : text
+                                }
                                 receive(Phrase(start: offset + result.range.start.seconds, end: offset + result.range.end.seconds,
                                     language: language, words: String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines),
-                                    confidence: score, final: result.isFinal))
+                                    confidence: score, final: result.isFinal, uncertain:weakWords, hasScore:!scores.isEmpty))
                             }
                             if stream === source { fail(source, CaptionError.unavailable) }
                         } catch { fail(source, error) }
@@ -549,6 +645,9 @@ extension HUD {
 
     func updateCaption() {
         guard let last = timeline.phrases.last else { return }
+        verification.stringValue = last.warnings.isEmpty ? "TRANSLATION" : "⚠ Check " + last.warnings.joined(separator:", ")
+        verification.textColor = last.warnings.isEmpty ? .systemMint : .systemOrange
+        meter.isHidden = !last.warnings.isEmpty
         direction.stringValue = (reviewing ? "PAUSED" : (last.final ? localeID : "Draft")) + "   /   " + last.language.uppercased() + " → " + last.target.uppercased()
         refreshHistory()
         let recent = timeline.phrases.suffix(1)
@@ -619,12 +718,13 @@ extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
         lines.removeAll()
         rows.frame = .zero
         meter.stringValue = ""
+        meter.isHidden = false
         if !preserve {
             timeline = Timeline()
             latency.title = "Last translation • —"
         } else {
             for i in timeline.phrases.indices where timeline.phrases[i].translated == nil {
-                timeline.phrases[i].translated = "Translation interrupted"
+                timeline.phrases[i].setTranslation(nil, failure:"Translation interrupted")
             }
         }
         audioSeconds = 0
@@ -721,6 +821,7 @@ class HUD: NSObject {
     var timeline = Timeline()
     var jobs = [UUID: Task<Void, Never>]()
     var sessions = [String: TranslationSession]()
+    let verification = NSTextField(labelWithString:"TRANSLATION")
     let direction = NSTextField(labelWithString: "")
     let translation = NSTextField(wrappingLabelWithString: "")
     let caption = NSTextField(wrappingLabelWithString: "")
@@ -771,7 +872,7 @@ class HUD: NSObject {
             menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
         }
         menu.addItem(.separator())
-        for (title, action) in [("Previous phrase   ⌥↑",#selector(previous)),("Next phrase   ⌥↓",#selector(next)),("Pause / resume history   ⌥Space",#selector(freeze)),("Return to live   ⌥L",#selector(live)),("Toggle bookmark   ⌥B",#selector(bookmark)),("Next bookmark",#selector(nextStar)),("Search call   ⌥F",#selector(find))] {
+        for (title, action) in [("Previous phrase   ⌥↑",#selector(previous)),("Next phrase   ⌥↓",#selector(next)),("Pause / resume history   ⌥Space",#selector(freeze)),("Return to live   ⌥L",#selector(live)),("Toggle bookmark   ⌥B",#selector(bookmark)),("Next bookmark",#selector(nextStar)),("Next phrase to check",#selector(nextWarning)),("Search call   ⌥F",#selector(find))] {
             menu.addItem(withTitle:title,action:action,keyEquivalent:"").target = self
         }
         speechLag.isEnabled = false
@@ -840,7 +941,11 @@ class HUD: NSObject {
             direction.stringValue = "ORIGINAL   /   " + localeID
             direction.frame = NSRect(x: 20, y: 76, width: w/2-36, height: 20)
             view.addSubview(direction)
-            label("TRANSLATION", w/2+12, 76, .systemMint, header: true)
+            verification.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
+            verification.frame = NSRect(x:w/2+12,y:76,width:w/2-36,height:20)
+            verification.stringValue = "TRANSLATION"
+            verification.textColor = .systemMint
+            view.addSubview(verification)
             meter.textColor = .white
             meter.alignment = .right
             meter.frame = NSRect(x: w-200, y: 76, width: 180, height: 22)
