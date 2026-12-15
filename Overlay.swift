@@ -288,8 +288,7 @@ struct Phrase {
     private(set) var checks = [String]()
     var warnings: [String] {
         var tags = checks
-        if !hasScore { tags.insert("unscored", at: 0) }
-        else if confidence < Self.threshold { tags.insert("speech", at: 0) }
+        if hasScore && confidence < Self.threshold { tags.insert("speech", at: 0) }
         return tags
     }
     mutating func setTranslation(_ text: String?, failure: String = "Translation unavailable. Check offline English and Spanish downloads.") {
