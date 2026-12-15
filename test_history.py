@@ -26,6 +26,38 @@ precondition(!call.phrases.contains { $0.id == draft })
 precondition(!call.insert(phrase(600, final: false)))
 call = Timeline()
 precondition(call.phrases.isEmpty)
+func candidate(_ start: Double, _ end: Double, _ lang: String, _ words: String, _ score: Double, _ final: Bool = true) -> Phrase {
+    Phrase(start: start, end: end, language: lang, words: words, confidence: score, final: final)
+}
+let sentence = candidate(0,6,"en","The meeting is Friday at ten in the morning",0.80)
+precondition(call.insert(sentence))
+call.phrases[0].star = true
+call.phrases[0].translated = "La reunión es el viernes a las diez de la mañana"
+_ = call.insert(candidate(2,3,"es","viernes",0.92))
+precondition(call.phrases.first?.id == sentence.id && call.phrases[0].star && call.phrases[0].translated != nil, "Nested result erased a sentence")
+precondition(!call.insert(candidate(0,6,"es","viernes",0.99,false)))
+precondition(call.insert(candidate(6,8,"es","Muchas gracias",0.95)))
+precondition(call.phrases.last?.language == "es")
+precondition(call.resumeOffset == 8)
+precondition(!call.insert(candidate(6,8,"en","many thanks",0.96)))
+let original = call.phrases[1]
+precondition(call.insert(candidate(6,8,"es","Muchas gracias.",0.97)))
+precondition(call.phrases[1].alternatives.contains(original.words))
+precondition(call.index(of: original) == nil)
+precondition(call.insert(candidate(8,10,"en","Welcome",0.75)))
+precondition(call.insert(candidate(8,10,"es","Bienvenido",0.95)))
+precondition(call.phrases.last?.alternatives == ["Welcome"])
+call = Timeline()
+for n in 0..<3600 { precondition(call.insert(phrase(n, final:true))) }
+for n in [0,16,1800,3599] {
+    let window = call.window(around:n)
+    precondition(window.count == 32 && window.contains(n))
+    precondition(call.index(of:call.phrases[n]) == n)
+}
+precondition(call.resumeOffset == 3600)
+call = Timeline()
+precondition(call.resumeOffset == 0 && call.window(around:0).isEmpty)
+
 """
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "history.swift"
