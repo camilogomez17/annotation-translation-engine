@@ -2,6 +2,177 @@ import AppKit
 
 import ScreenCaptureKit
 import CoreMedia
+import Speech
+import AVFoundation
+
+struct Transcript {
+    var settled = ""
+    var draft = ""
+    mutating func receive(_ words: String, final: Bool) {
+        draft = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        if final {
+            settled = String([settled, draft].filter { !$0.isEmpty }.joined(separator: " ").suffix(1800))
+            draft = ""
+        }
+    }
+    var text: String { [settled, draft].filter { !$0.isEmpty }.joined(separator: " ") }
+}
+
+enum CaptionError: LocalizedError {
+    case unavailable, conversion, lag
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "Speech recognition unavailable. Check the language and speech model download."
+        case .conversion: return "Could not convert the selected application's audio."
+        case .lag: return "Captions fell behind audio. Restart capture to resume."
+        }
+    }
+}
+
+// One output per capture. Only the serial audio queue touches the converter.
+final class SpeechFeed: NSObject, SCStreamOutput {
+    let format: AVAudioFormat
+    let input: AsyncStream<AnalyzerInput>.Continuation
+    var converter: AVAudioConverter?
+    var lastLevel = 0.0
+    var peak: Float = 0
+    let level: (Result<Int, CaptionError>) -> Void
+    init(format: AVAudioFormat, input: AsyncStream<AnalyzerInput>.Continuation, level: @escaping (Result<Int, CaptionError>) -> Void) {
+        self.format = format
+        self.input = input
+        self.level = level
+    }
+
+    func convert(_ pcm: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
+        if pcm.format == format { return pcm }
+        if converter?.inputFormat != pcm.format {
+            converter = AVAudioConverter(from: pcm.format, to: format)
+            converter?.primeMethod = .none
+        }
+        let frames = ceil(Double(pcm.frameLength) * format.sampleRate / pcm.format.sampleRate)
+        guard let converter, let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: UInt32(frames) + 32) else { throw CaptionError.conversion }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: out, error: &error) { _, state in
+            if supplied { state.pointee = .noDataNow; return nil }
+            supplied = true
+            state.pointee = .haveData
+            return pcm
+        }
+        if status == .error { throw CaptionError.conversion }
+        return out
+    }
+
+    func stream(_ source: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .audio, buffer.isValid, buffer.numSamples > 0 else { return }
+        do {
+            guard let description = buffer.formatDescription,
+                  let pcm = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(cmAudioFormatDescription: description),
+                                             frameCapacity: UInt32(buffer.numSamples)) else { throw CaptionError.conversion }
+            pcm.frameLength = pcm.frameCapacity
+            guard CMSampleBufferCopyPCMDataIntoAudioBufferList(buffer, at: 0, frameCount: Int32(buffer.numSamples),
+                                                              into: pcm.mutableAudioBufferList) == noErr else { throw CaptionError.conversion }
+            if let samples = pcm.floatChannelData?[0] {
+                for i in 0..<Int(pcm.frameLength) { peak = max(peak, abs(samples[i])) }
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastLevel > 0.15 {
+                level(.success(Int(min(1, sqrt(peak)) * 20)))
+                peak = 0
+                lastLevel = now
+            }
+            let out = try convert(pcm)
+            if out.frameLength > 0, case .dropped = input.yield(AnalyzerInput(buffer: out)) {
+                throw CaptionError.lag
+            }
+        } catch {
+            input.finish()
+            level(.failure(error as? CaptionError ?? .conversion))
+        }
+    }
+}
+
+extension HUD {
+    @objc func language(_ sender: NSMenuItem) {
+        localeID = sender.tag == 0 ? "en-US" : "es-MX"
+        for option in languages { option.state = option === sender ? .on : .off }
+    }
+
+    func prepare(_ source: SCStream) {
+        preparing = true
+        audioItem.title = "Cancel speech setup"
+        audioItem.isEnabled = true
+        setup = Task { @MainActor in
+            do {
+                guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: localeID)) else { throw CaptionError.unavailable }
+                let speech = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
+                if let request = try await AssetInventory.assetInstallationRequest(supporting: [speech]) {
+                    guard stream === source else { return }
+                    caption.stringValue = "Downloading speech model…"
+                    try await request.downloadAndInstall()
+                }
+                guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [speech]) else { throw CaptionError.unavailable }
+                guard stream === source else { return }
+                let engine = SpeechAnalyzer(modules: [speech])
+                analyzer = engine
+                let (sequence, sink) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingOldest(300))
+                let output = SpeechFeed(format: format, input: sink) { [weak self, weak source] result in
+                    DispatchQueue.main.async {
+                        guard let self, let source, self.stream === source else { return }
+                        switch result {
+                        case .failure(let error): self.fail(source, error)
+                        case .success(let count):
+                            self.meter.stringValue = count == 0 ? "Quiet" : String(repeating: "▮", count: count)
+                        }
+                    }
+                }
+                feed = output
+                try source.addStreamOutput(output, type: .audio, sampleHandlerQueue: queue)
+                results = Task { @MainActor in
+                    do {
+                        for try await result in speech.results {
+                            guard stream === source else { return }
+                            transcript.receive(String(result.text.characters), final: result.isFinal)
+                            updateCaption()
+                        }
+                        if stream === source { fail(source, CaptionError.unavailable) }
+                    } catch { fail(source, error) }
+                }
+                try await engine.start(inputSequence: sequence)
+                guard stream === source else { return }
+                audioItem.isEnabled = false
+                preparing = false
+                try await source.startCapture()
+                guard stream === source else { return }
+                audioItem.title = "Stop audio"
+                audioItem.isEnabled = true
+                if transcript.text.isEmpty { caption.stringValue = "Listening…" }
+            } catch { fail(source, error) }
+        }
+    }
+
+    func fail(_ source: SCStream, _ error: Error) {
+        guard stream === source else { return }
+        source.stopCapture { _ in }
+        resetAudio(error.localizedDescription)
+    }
+
+    func updateCaption() {
+        let words = transcript.text
+        guard !words.isEmpty else { return }
+        let bounds = caption.bounds
+        let attributes: [NSAttributedString.Key: Any] = [.font: caption.font!]
+        var tail = words.suffix(900)
+        while !tail.isEmpty && (String(tail) as NSString).boundingRect(
+            with: NSSize(width: bounds.width - 12, height: 10000),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes
+        ).height > bounds.height - 4 {
+            tail = tail.dropFirst((tail.prefix(40).firstIndex(where: { $0.isWhitespace }).map { tail.distance(from: tail.startIndex, to: $0) } ?? 20) + 1)
+        }
+        caption.stringValue = String(tail)
+    }
+}
+
 
 final class DragSurface: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { self }
@@ -9,10 +180,11 @@ final class DragSurface: NSView {
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
 }
 
-extension HUD: SCContentSharingPickerObserver, SCStreamOutput, SCStreamDelegate {
+extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
     @objc func chooseAudio() {
         if let current = stream {
             audioItem.isEnabled = false
+            if preparing { resetAudio(); return }
             current.stopCapture { error in
                 DispatchQueue.main.async {
                     guard self.stream === current else { return }
@@ -25,6 +197,7 @@ extension HUD: SCContentSharingPickerObserver, SCStreamOutput, SCStreamDelegate 
             return
         }
         audioItem.isEnabled = false
+        languages.forEach { $0.isEnabled = false }
         let picker = SCContentSharingPicker.shared
         var config = SCContentSharingPickerConfiguration()
         config.allowedPickerModes = [.singleApplication]
@@ -36,6 +209,18 @@ extension HUD: SCContentSharingPickerObserver, SCStreamOutput, SCStreamDelegate 
 
     func resetAudio(_ message: String = "") {
         stream = nil
+        preparing = false
+        setup?.cancel()
+        results?.cancel()
+        setup = nil
+        results = nil
+        feed?.input.finish()
+        feed = nil
+        if let old = analyzer { Task { await old.cancelAndFinishNow() } }
+        analyzer = nil
+        transcript = Transcript()
+        caption.stringValue = ""
+        languages.forEach { $0.isEnabled = true }
         SCContentSharingPicker.shared.isActive = false
         audioItem.title = "Choose app for audio…"
         audioItem.isEnabled = true
@@ -66,20 +251,13 @@ extension HUD: SCContentSharingPickerObserver, SCStreamOutput, SCStreamDelegate 
             config.width = 2
             config.height = 2
             let source = SCStream(filter: filter, configuration: config, delegate: self)
-            do {
-                try source.addStreamOutput(self, type: .audio, sampleHandlerQueue: self.queue)
-                self.stream = source
-                self.item.button?.title = "● AUDIO"
-                self.render()
-                source.startCapture { error in
-                    DispatchQueue.main.async {
-                        guard self.stream === source else { return }
-                        if let error { self.resetAudio(error.localizedDescription); return }
-                        self.audioItem.title = "Stop audio"
-                        self.audioItem.isEnabled = true
-                    }
-                }
-            } catch { self.resetAudio(error.localizedDescription) }
+            self.stream = source
+            self.pairs.removeAll()
+            self.caption.stringValue = "Preparing on-device speech…"
+            self.meter.stringValue = ""
+            self.item.button?.title = "● AUDIO"
+            self.render()
+            self.prepare(source)
         }
     }
     func stream(_ source: SCStream, didStopWithError error: Error) {
@@ -87,26 +265,7 @@ extension HUD: SCContentSharingPickerObserver, SCStreamOutput, SCStreamDelegate 
             if self.stream === source { self.resetAudio(error.localizedDescription) }
         }
     }
-    func stream(_ source: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, buffer.isValid else { return }
-        // Only a peak value crosses to the UI. Discard PCM after each buffer.
-        try? buffer.withAudioBufferList { list, _ in
-            for channel in list {
-                guard let data = channel.mData else { continue }
-                let samples = UnsafeRawBufferPointer(start: data, count: Int(channel.mDataByteSize)).bindMemory(to: Float.self)
-                for sample in samples { peak = max(peak, abs(sample)) }
-            }
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastUpdate > 0.1 else { return }
-        lastUpdate = now
-        let count = Int(min(1, sqrt(peak)) * 24)
-        peak = 0
-        DispatchQueue.main.async {
-            guard self.stream === source else { return }
-            self.meter.stringValue = count == 0 ? "Listening • quiet" : String(repeating: "▮", count: count)
-        }
-    }
+
 }
 
 struct Pair: Decodable {
@@ -119,8 +278,15 @@ class HUD: NSObject {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var pairs = [Pair]()
     let queue = DispatchQueue(label: "audio")
-    var peak: Float = 0
-    var lastUpdate: TimeInterval = 0
+    var localeID = "en-US"
+    var languages = [NSMenuItem]()
+    var preparing = false
+    var setup: Task<Void, Never>?
+    var results: Task<Void, Never>?
+    var feed: SpeechFeed?
+    var analyzer: SpeechAnalyzer?
+    var transcript = Transcript()
+    let caption = NSTextField(wrappingLabelWithString: "")
     var stream: SCStream?
     let meter = NSTextField(labelWithString: "")
     let audioItem = NSMenuItem(title: "Choose app for audio…", action: #selector(chooseAudio), keyEquivalent: "")
@@ -141,6 +307,13 @@ class HUD: NSObject {
         menu.autoenablesItems = false
         audioItem.target = self
         menu.addItem(audioItem)
+        for (index, title) in ["English", "Español"].enumerated() {
+            let option = menu.addItem(withTitle: title, action: #selector(language(_:)), keyEquivalent: "")
+            option.tag = index
+            option.target = self
+            option.state = index == 0 ? .on : .off
+            languages.append(option)
+        }
         menu.addItem(.separator())
         for (name, action) in [("Show / hide", #selector(toggle)), ("Toggle click-through", #selector(lock)), ("Compact / expanded", #selector(size)), ("Cycle background opacity", #selector(fade)), ("Center at bottom", #selector(center)), ("Quit", #selector(quit))] {
             menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
@@ -187,12 +360,16 @@ class HUD: NSObject {
             view.addSubview(field)
         }
         if stream != nil {
-            label("APP AUDIO   /   LEVEL TEST", 20, h-36, .systemMint, header: true)
-            label("TRANSCRIPTION OFF", w/2+12, h-36, .systemMint, header: true)
-            meter.stringValue = "Waiting for audio…"
+            label("LIVE TRANSCRIPT   /   " + localeID, 20, h-36, .systemMint, header: true)
             meter.textColor = .white
-            meter.frame = NSRect(x: 20, y: h-82, width: w-40, height: 28)
+            meter.alignment = .right
+            meter.frame = NSRect(x: w/2, y: h-36, width: w/2-20, height: 22)
             view.addSubview(meter)
+            caption.font = .systemFont(ofSize: 19, weight: .medium)
+            caption.textColor = .white
+            caption.frame = NSRect(x: 18, y: 10, width: w-36, height: h-52)
+            view.addSubview(caption)
+            updateCaption()
             return
         }
         label("SCRIPT   /   DEMO", 20, h-36, .systemMint, header: true)
