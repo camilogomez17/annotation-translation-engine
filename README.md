@@ -20,6 +20,17 @@ Download English and Spanish in **System Settings → General → Language & Reg
 
 Auto mode runs two speech analyzers and compares confidence for overlapping segments. It can pick the wrong language or lose words when segments differ, particularly for brief replies, mixed speech or overlapping voices. Manual mode uses one analyzer. Apple Translation translates each selected phrase locally into the opposite language. Verify names, numbers and meaning against the speaker. Only use authorized audio.
 
+## Reviewing speech and translation warnings
+
+Orange **Check** labels appear in the live header and remain on history rows. Choose **Next phrase to check** in the menu bar to cycle through flagged rows. The latest draft can change as speech continues.
+
+- **Speech** means the average speech recognition score or a scored text segment fell below 0.70. This threshold is a heuristic. It is not a probability of correctness. Uncertain segments are listed under the original. **Unscored** means the recognizer returned no scores.
+- **Numbers** compares written digits in sequence, including repeated values. **Units** checks recognized units attached to digits, including common English and Spanish dosage and time units.
+- **Negation** means only one side contains a recognized negative expression.
+- **Translation unavailable** means the translation failed, was empty or was interrupted.
+
+These checks never rewrite the transcript or the translation. They can miss spoken number words, negation scope, unit conversions and mistakes present on both sides. Reordered dates and different number formatting can trigger false alarms. Compare with the speaker and ask for clarification when necessary. An unflagged line can still be wrong.
+
 ## Reviewing a call
 
 Expanded mode keeps the active call in memory with elapsed timestamps, original text and translation. Scroll upward to pause following. The bottom strip continues showing live speech. Click a row to select it, then click ★ Bookmark. Use Next bookmark in the menu to cycle through saved lines. Search either column and press Enter repeatedly to cycle through matches. Click Live to catch up.
