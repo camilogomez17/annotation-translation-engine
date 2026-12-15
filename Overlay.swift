@@ -7,7 +7,195 @@ import AVFoundation
 
 import Translation
 
+import NaturalLanguage
+
+final class HistoryPanel: NSPanel {
+    weak var hud: HUD?
+    override var canBecomeKey: Bool { true }
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.modifierFlags.intersection([.option,.command,.control,.shift]) == .option,
+           let hud, hud.stream != nil, windowResponderIsNotEditing {
+            switch event.keyCode {
+            case 126: hud.previous()
+            case 125: hud.next()
+            case 49: hud.freeze()
+            case 37: hud.live()
+            case 11: hud.bookmark()
+            case 3: hud.find()
+            case 51: hud.resetCall()
+            default: super.sendEvent(event)
+            }
+        } else { super.sendEvent(event) }
+    }
+    var windowResponderIsNotEditing: Bool { !(firstResponder is NSTextView) }
+}
+
+final class Rows: NSView {
+    override var isFlipped: Bool { true }
+}
+
+final class HistoryScroll: NSScrollView {
+    weak var hud: HUD?
+    override func scrollWheel(with event: NSEvent) {
+        window?.makeKey()
+        window?.makeFirstResponder(nil)
+        if event.scrollingDeltaY > 0 { hud?.pauseReview() }
+        super.scrollWheel(with: event)
+        hud?.trackScroll()
+    }
+}
+
+final class Line: NSView {
+    weak var hud: HUD?
+    override func hitTest(_ point: NSPoint) -> NSView? { frame.contains(point) ? self : nil }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        window?.makeKey()
+        window?.makeFirstResponder(nil)
+        if let index = hud?.lines.firstIndex(where: { $0 === self }) { hud?.jump(index) }
+    }
+    let time = NSTextField(labelWithString: "")
+    let left = NSTextField(wrappingLabelWithString: "")
+    let right = NSTextField(wrappingLabelWithString: "")
+    var id: UUID?
+    var translated: String?
+    static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.address.rawValue | NSTextCheckingResult.CheckingType.date.rawValue)
+    static let numbers = try! NSRegularExpression(pattern: #"(?i)\b\d+(?:[.,:/-]\d+)*(?:\s?(?:mcg|mg|ml|kg|g|units?|unidades|miligramos?))?\b"#)
+    static func mark(_ text: String) -> NSAttributedString {
+        let value = NSMutableAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 15), .foregroundColor: NSColor.white])
+        let range = NSRange(location: 0, length: value.length)
+        func tint(_ r: NSRange) { value.addAttribute(.foregroundColor, value: NSColor.systemYellow, range: r) }
+        for match in numbers.matches(in: text, range: range) { tint(match.range) }
+        for match in detector?.matches(in: text, range: range) ?? [] { tint(match.range) }
+        let tagger = NLTagger(tagSchemes: [.nameType])
+        tagger.string = text
+        tagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameType, options: [.joinNames,.omitWhitespace]) { tag, r in
+            if tag == .personalName { tint(NSRange(r, in: text)) }
+            return true
+        }
+        return value
+    }
+    func configure(_ p: Phrase, width: CGFloat, y: CGFloat, selected: Bool) {
+        if time.superview == nil {
+            for field in [time,left,right] { addSubview(field) }
+            time.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+            wantsLayer = true
+        }
+        let seconds = Int(p.start)
+        time.stringValue = String(format: "%02d:%02d", seconds/60, seconds%60) + (p.star ? " ★" : "")
+        time.textColor = p.star ? .systemYellow : .systemMint
+        layer?.backgroundColor = selected ? NSColor.white.withAlphaComponent(0.16).cgColor : nil
+        if id != p.id { left.attributedStringValue = Self.mark(p.words) }
+        if id != p.id || translated != p.translated {
+            right.attributedStringValue = Self.mark(p.translated ?? "…")
+        }
+        id = p.id
+        translated = p.translated
+        let col = (width-98)/2
+        let h = rowHeight(left,right, width: col)
+        frame = NSRect(x: 0, y: y, width: width, height: h+14)
+        time.frame = NSRect(x: 4,y: h-10,width: 72,height: 18)
+        left.frame = NSRect(x: 76,y: 7,width: col,height: h)
+        right.frame = NSRect(x: 88+col,y: 7,width: col,height: h)
+    }
+    private func rowHeight(_ a: NSTextField, _ b: NSTextField, width: CGFloat) -> CGFloat {
+        let size = NSSize(width: width,height: 100000)
+        return ceil(Swift.max(22,a.cell!.cellSize(forBounds: NSRect(origin:.zero,size:size)).height,b.cell!.cellSize(forBounds: NSRect(origin:.zero,size:size)).height))
+    }
+}
+
+extension HUD {
+    @objc func resetCall() {
+        if stream != nil && audioItem.isEnabled { chooseAudio() }
+        else if stream != nil { resetRequested = true }
+        else if stream == nil { resetAudio() }
+    }
+    var position: Int {
+        guard let anchor else { return timeline.phrases.count-1 }
+        return timeline.phrases.lastIndex { $0.start <= anchor } ?? 0
+    }
+    func pauseReview() {
+        if anchor == nil { anchor = timeline.phrases.last?.start }
+    }
+    func trackScroll() {
+        guard anchor != nil else { return }
+        let rect = history.documentVisibleRect
+        if let index = lines.firstIndex(where: { $0.frame.maxY > rect.minY }), timeline.phrases.indices.contains(index) {
+            anchor = timeline.phrases[index].start
+        }
+        refreshHistory()
+    }
+    func jump(_ index: Int) {
+        guard timeline.phrases.indices.contains(index) else { return }
+        anchor = timeline.phrases[index].start
+        if compact { compact = false; render() }
+        refreshHistory()
+        history.contentView.scroll(to: NSPoint(x:0,y:lines[index].frame.minY))
+        history.reflectScrolledClipView(history.contentView)
+    }
+    @objc func previous() { jump(max(0,position-1)) }
+    @objc func next() { if position+1 >= timeline.phrases.count { live() } else { jump(position+1) } }
+    @objc func live() { anchor = nil; refreshHistory() }
+    @objc func freeze() { if anchor == nil { jump(position) } else { live() } }
+    @objc func bookmark() {
+        guard timeline.phrases.indices.contains(position) else { return }
+        timeline.phrases[position].star.toggle()
+        refreshHistory()
+    }
+    @objc func nextStar() {
+        let marked = timeline.phrases.indices.filter { timeline.phrases[$0].star }
+        if let index = marked.first(where: { $0 > position }) ?? marked.first { jump(index) } else { NSSound.beep() }
+    }
+    @objc func find() {
+        guard stream != nil else { return }
+        compact = false
+        panel.ignoresMouseEvents = false
+        render()
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(search)
+    }
+    @objc func locate() {
+        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { live(); return }
+        let entries = timeline.phrases
+        for offset in 1...max(1,entries.count) where !entries.isEmpty {
+            let index = (position+offset) % entries.count
+            let p = entries[index]
+            if p.words.localizedCaseInsensitiveContains(query) || (p.translated ?? "").localizedCaseInsensitiveContains(query) {
+                jump(index)
+                return
+            }
+        }
+        NSSound.beep()
+    }
+    func refreshHistory() {
+        guard !compact, stream != nil, history.contentSize.width > 120 else { return }
+        let phrases = timeline.phrases
+        let width = history.contentSize.width
+        let oldY = history.documentVisibleRect.minY
+        let oldTop = lines.firstIndex { $0.frame.maxY > oldY }
+        let offset = oldTop.map { oldY-lines[$0].frame.minY } ?? 0
+        while lines.count > phrases.count { lines.removeLast().removeFromSuperview() }
+        let selected = anchor == nil ? -1 : position
+        var y: CGFloat = 0
+        for (i,p) in phrases.enumerated() {
+            if i == lines.count { let row = Line(); row.hud = self; lines.append(row); rows.addSubview(row) }
+            let row = lines[i]
+            if row.id != p.id || row.translated != p.translated || row.frame.width != width || row.frame.minY != y || i == selected || row.layer?.backgroundColor != nil || row.time.stringValue.contains("★") != p.star {
+                row.configure(p,width:width,y:y,selected:i == selected)
+            }
+            y = row.frame.maxY
+        }
+        rows.frame.size = NSSize(width: width,height: max(y,history.contentSize.height))
+        let target = anchor == nil ? y-history.contentSize.height : oldTop.flatMap { lines.indices.contains($0) ? lines[$0].frame.minY+offset : nil } ?? oldY
+        history.contentView.scroll(to: NSPoint(x:0,y:max(0,target)))
+        history.reflectScrolledClipView(history.contentView)
+        follow.title = anchor == nil ? "Live" : "↓ Live · \(max(0, phrases.count-1-selected)) newer"
+    }
+}
+
 struct Phrase {
+    var star = false
     let id = UUID()
     let start: Double
     let end: Double
@@ -38,10 +226,10 @@ struct Timeline {
             }
         }
         phrases.removeAll { p in overlaps.contains { $0.id == p.id } }
-        phrases.append(next)
-        phrases.sort { $0.start < $1.start }
-        phrases = Array(phrases.suffix(10))
-        return phrases.contains { $0.id == next.id }
+        var replacement = next
+        replacement.star = overlaps.contains { $0.star }
+        phrases.insert(replacement, at: phrases.lastIndex { $0.start <= next.start }.map { $0+1 } ?? 0)
+        return true
     }
 }
 
@@ -213,6 +401,7 @@ extension HUD {
                 guard stream === source else { return }
                 audioItem.title = "Stop audio"
                 audioItem.isEnabled = true
+                if resetRequested { chooseAudio(); return }
                 if timeline.phrases.isEmpty { caption.stringValue = "Listening…" }
             } catch { fail(source, error) }
         }
@@ -227,7 +416,8 @@ extension HUD {
     func updateCaption() {
         guard let last = timeline.phrases.last else { return }
         direction.stringValue = localeID + "   /   " + last.language.uppercased() + " → " + last.target.uppercased()
-        let recent = timeline.phrases.suffix(compact ? 1 : 3)
+        refreshHistory()
+        let recent = timeline.phrases.suffix(1)
         fit(recent.map { $0.words }.joined(separator: "  •  "), into: caption)
         fit(recent.map { $0.translated ?? "…" }.joined(separator: "  •  "), into: translation)
     }
@@ -249,9 +439,13 @@ extension HUD {
 
 
 final class DragSurface: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { self }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        if hit is NSButton || hit is NSScrollView || hit?.enclosingScrollView != nil || (hit as? NSTextField)?.isEditable == true || hit is NSTextView { return hit }
+        return self
+    }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+    override func mouseDown(with event: NSEvent) { window?.makeKey(); window?.performDrag(with: event) }
 }
 
 extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
@@ -282,6 +476,7 @@ extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
     }
 
     func resetAudio(_ message: String = "") {
+        resetRequested = false
         stream = nil
         preparing = false
         setup?.cancel()
@@ -295,6 +490,13 @@ extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
         jobs.values.forEach { $0.cancel() }
         jobs.removeAll()
         sessions.removeAll()
+        anchor = nil
+        panel.makeFirstResponder(nil)
+        search.stringValue = ""
+        lines.forEach { $0.removeFromSuperview() }
+        lines.removeAll()
+        rows.frame = .zero
+        meter.stringValue = ""
         timeline = Timeline()
         translation.stringValue = ""
         direction.stringValue = ""
@@ -330,6 +532,7 @@ extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
             config.width = 2
             config.height = 2
             let source = SCStream(filter: filter, configuration: config, delegate: self)
+            self.hasCaptured = true
             self.stream = source
             self.pairs.removeAll()
             self.caption.stringValue = "Preparing on-device speech…"
@@ -353,12 +556,20 @@ struct Pair: Decodable {
 }
 
 class HUD: NSObject {
-    let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let history = HistoryScroll()
+    let rows = Rows()
+    var lines = [Line]()
+    var anchor: Double?
+    let search = NSTextField()
+    let follow = NSButton()
+    let panel = HistoryPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var pairs = [Pair]()
     let queue = DispatchQueue(label: "audio")
     var localeID = "Auto"
     var languages = [NSMenuItem]()
+    var resetRequested = false
+    var hasCaptured = false
     var preparing = false
     var setup: Task<Void, Never>?
     var results = [Task<Void, Never>]()
@@ -377,6 +588,19 @@ class HUD: NSObject {
     var compact = false
 
     func start() {
+        panel.hud = self
+        history.hud = self
+        history.drawsBackground = false
+        history.hasVerticalScroller = true
+        history.scrollerStyle = .overlay
+        history.documentView = rows
+        search.placeholderString = "Search • Enter for next"
+        search.target = self
+        search.action = #selector(locate)
+        search.isAutomaticTextCompletionEnabled = false
+        follow.target = self
+        follow.action = #selector(live)
+        follow.bezelStyle = .rounded
         panel.level = .floating
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
@@ -390,6 +614,8 @@ class HUD: NSObject {
         menu.autoenablesItems = false
         audioItem.target = self
         menu.addItem(audioItem)
+        menu.addItem(withTitle: "Reset call — stop and clear", action: #selector(resetCall), keyEquivalent: "").target = self
+        menu.addItem(.separator())
         for (index, title) in ["Auto • English ⇄ Español", "English → Español", "Español → English"].enumerated() {
             let option = menu.addItem(withTitle: title, action: #selector(language(_:)), keyEquivalent: "")
             option.tag = index
@@ -401,6 +627,10 @@ class HUD: NSObject {
         for (name, action) in [("Show / hide", #selector(toggle)), ("Toggle click-through", #selector(lock)), ("Compact / expanded", #selector(size)), ("Cycle background opacity", #selector(fade)), ("Center at bottom", #selector(center)), ("Quit", #selector(quit))] {
             menu.addItem(withTitle: name, action: action, keyEquivalent: "").target = self
         }
+        menu.addItem(.separator())
+        for (title, action) in [("Previous phrase   ⌥↑",#selector(previous)),("Next phrase   ⌥↓",#selector(next)),("Pause / resume history   ⌥Space",#selector(freeze)),("Return to live   ⌥L",#selector(live)),("Toggle bookmark   ⌥B",#selector(bookmark)),("Next bookmark",#selector(nextStar)),("Search call   ⌥F",#selector(find))] {
+            menu.addItem(withTitle:title,action:action,keyEquivalent:"").target = self
+        }
         item.menu = menu
         render()
         center()
@@ -408,7 +638,7 @@ class HUD: NSObject {
         DispatchQueue.global().async {
             while let line = readLine() {
                 guard let rows = try? JSONDecoder().decode([Pair].self, from: Data(line.utf8)) else { continue }
-                DispatchQueue.main.async { if self.stream == nil { self.pairs = rows; self.render() } }
+                DispatchQueue.main.async { if self.stream == nil && !self.hasCaptured { self.pairs = rows; self.render() } }
             }
             DispatchQueue.main.async { self.quit() }
         }
@@ -428,8 +658,12 @@ class HUD: NSObject {
 
     func render() {
         let w = min(880, (NSScreen.main?.visibleFrame.width ?? 900) - 32)
-        let h: CGFloat = compact ? 112 : 218
+        let h: CGFloat = compact || (hasCaptured && stream == nil) ? 112 : (stream == nil ? 218 : 340)
+        let origin = panel.frame.origin
         panel.setContentSize(NSSize(width: w, height: h))
+        if let screen = panel.screen?.visibleFrame {
+            panel.setFrameOrigin(NSPoint(x:origin.x,y:max(screen.minY,min(origin.y,screen.maxY-h))))
+        }
         let view = DragSurface(frame: NSRect(x: 0, y: 0, width: w, height: h))
         view.wantsLayer = true
         view.layer?.cornerRadius = 16
@@ -443,23 +677,39 @@ class HUD: NSObject {
             view.addSubview(field)
         }
         if stream != nil {
+            if !compact {
+                history.frame = NSRect(x: 14,y: 116,width: w-28,height: h-164)
+                view.addSubview(history)
+                search.frame = NSRect(x: 18,y:h-37,width: min(220,w*0.32),height: 24)
+                view.addSubview(search)
+                follow.frame = NSRect(x:w-188,y:h-40,width:170,height:30)
+                view.addSubview(follow)
+                let star = NSButton(title:"★ Bookmark",target:self,action:#selector(bookmark))
+                star.frame = NSRect(x: w/2-68,y:h-40,width:136,height:30)
+                view.addSubview(star)
+            }
             direction.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
             direction.textColor = .systemMint
             direction.stringValue = "ORIGINAL   /   " + localeID
-            direction.frame = NSRect(x: 20, y: h-36, width: w/2-36, height: 20)
+            direction.frame = NSRect(x: 20, y: 76, width: w/2-36, height: 20)
             view.addSubview(direction)
-            label("TRANSLATION", w/2+12, h-36, .systemMint, header: true)
+            label("TRANSLATION", w/2+12, 76, .systemMint, header: true)
             meter.textColor = .white
             meter.alignment = .right
-            meter.frame = NSRect(x: w-200, y: h-36, width: 180, height: 22)
+            meter.frame = NSRect(x: w-200, y: 76, width: 180, height: 22)
             view.addSubview(meter)
             for (field, x) in [(caption, CGFloat(18)), (translation, w/2+10)] {
                 field.font = .systemFont(ofSize: 18, weight: .medium)
                 field.textColor = .white
-                field.frame = NSRect(x: x, y: 10, width: w/2-30, height: h-52)
+                field.frame = NSRect(x: x, y: 10, width: w/2-30, height: 60)
                 view.addSubview(field)
             }
             updateCaption()
+            return
+        }
+        if hasCaptured {
+            label("READY   /   NO ACTIVE CALL", 20, h-36, .systemMint, header: true)
+            label("Choose app for audio… in the menu bar to start.", 20, h-96, .white)
             return
         }
         label("SCRIPT   /   DEMO", 20, h-36, .systemMint, header: true)
