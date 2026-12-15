@@ -58,6 +58,30 @@ precondition(call.resumeOffset == 3600)
 call = Timeline()
 precondition(call.resumeOffset == 0 && call.window(around:0).isEmpty)
 
+precondition(Comparison.flags("0.5 milligrams every 8 hours", "0,5 miligramos cada 8 horas").isEmpty)
+precondition(Comparison.flags("No tengo dolor", "I don’t have pain").isEmpty)
+precondition(Comparison.flags("No tengo dolor", "I have pain") == ["negation"])
+precondition(Comparison.flags("No fever", "Sin fiebre").isEmpty)
+precondition(Comparison.flags("5 mg", "50 mg") == ["numbers"])
+precondition(Comparison.flags("5 mg", "5 mcg") == ["units"])
+precondition(Comparison.flags("5 mg and 2 mL", "5 ml y 2 mg") == ["units"])
+precondition(Comparison.flags("2 tablets", "2 tabletas").isEmpty)
+precondition(Comparison.flags("10 mg twice", "10 dos veces") == ["units"])
+precondition(Comparison.flags("10 10", "10") == ["numbers"])
+precondition(Comparison.flags("120/80", "120/90") == ["numbers"])
+precondition(Comparison.flags("never 5 mg", "50 g") == ["numbers","units","negation"])
+var review = candidate(0,2,"en","No pain",0.5)
+review.setTranslation("Dolor")
+precondition(review.warnings == ["speech","negation"])
+review.setTranslation("Sin dolor")
+precondition(review.warnings == ["speech"])
+review.hasScore = false
+review.setTranslation(nil)
+precondition(review.warnings == ["unscored","translation unavailable"])
+var strong = candidate(0,1,"es","Hola",0.95)
+strong.uncertain = ["Hola"]
+precondition(strong.warnings == ["speech"])
+
 """
         with tempfile.TemporaryDirectory() as folder:
             script = Path(folder) / "history.swift"
