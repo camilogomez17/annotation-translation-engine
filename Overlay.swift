@@ -5,19 +5,74 @@ import CoreMedia
 import Speech
 import AVFoundation
 
-struct Transcript {
-    var settled = ""
-    var draft = ""
-    mutating func receive(_ words: String, final: Bool) {
-        draft = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        if final {
-            settled = String([settled, draft].filter { !$0.isEmpty }.joined(separator: " ").suffix(1800))
-            draft = ""
-        }
-    }
-    var text: String { [settled, draft].filter { !$0.isEmpty }.joined(separator: " ") }
+import Translation
+
+struct Phrase {
+    let id = UUID()
+    let start: Double
+    let end: Double
+    let language: String
+    let words: String
+    let confidence: Double
+    let final: Bool
+    var translated: String?
+    var target: String { language == "en" ? "es" : "en" }
 }
 
+struct Timeline {
+    var phrases = [Phrase]()
+    // The decoders may split the same stretch of audio differently.
+    mutating func insert(_ next: Phrase) -> Bool {
+        guard !next.words.isEmpty, next.end > next.start,
+              next.end >= (phrases.last?.end ?? 0) - 30 else { return false }
+        let overlaps = phrases.filter {
+            let shared = min($0.end, next.end) - max($0.start, next.start)
+            return shared > 0.5 * min($0.end - $0.start, next.end - next.start)
+        }
+        for old in overlaps {
+            if old.language == next.language {
+                if old.final && !next.final { return false }
+            } else {
+                if old.final && !next.final { return false }
+                if old.final == next.final && old.confidence + 0.025 >= next.confidence { return false }
+            }
+        }
+        phrases.removeAll { p in overlaps.contains { $0.id == p.id } }
+        phrases.append(next)
+        phrases.sort { $0.start < $1.start }
+        phrases = Array(phrases.suffix(10))
+        return phrases.contains { $0.id == next.id }
+    }
+}
+
+extension HUD {
+    @MainActor func receive(_ phrase: Phrase) {
+        guard timeline.insert(phrase) else { return }
+        for id in Array(jobs.keys) where !timeline.phrases.contains(where: { $0.id == id }) {
+            jobs.removeValue(forKey: id)?.cancel()
+        }
+        updateCaption()
+        jobs[phrase.id] = Task { @MainActor in
+            defer { jobs[phrase.id] = nil }
+            do {
+                if !phrase.final { try await Task.sleep(for: .milliseconds(220)) }
+                try Task.checkCancellation()
+                let session = sessions[phrase.language] ?? TranslationSession(
+                    installedSource: Locale.Language(identifier: phrase.language),
+                    target: Locale.Language(identifier: phrase.target))
+                sessions[phrase.language] = session
+                let response = try await session.translate(phrase.words)
+                guard let i = timeline.phrases.firstIndex(where: { $0.id == phrase.id }) else { return }
+                timeline.phrases[i].translated = response.targetText
+                updateCaption()
+            } catch {
+                guard !Task.isCancelled, let i = timeline.phrases.firstIndex(where: { $0.id == phrase.id }) else { return }
+                timeline.phrases[i].translated = "Translation unavailable. Check offline English and Spanish downloads."
+                updateCaption()
+            }
+        }
+    }
+}
 enum CaptionError: LocalizedError {
     case unavailable, conversion, lag
     var errorDescription: String? {
@@ -32,12 +87,12 @@ enum CaptionError: LocalizedError {
 // One output per capture. Only the serial audio queue touches the converter.
 final class SpeechFeed: NSObject, SCStreamOutput {
     let format: AVAudioFormat
-    let input: AsyncStream<AnalyzerInput>.Continuation
+    let input: [AsyncStream<AnalyzerInput>.Continuation]
     var converter: AVAudioConverter?
     var lastLevel = 0.0
     var peak: Float = 0
     let level: (Result<Int, CaptionError>) -> Void
-    init(format: AVAudioFormat, input: AsyncStream<AnalyzerInput>.Continuation, level: @escaping (Result<Int, CaptionError>) -> Void) {
+    init(format: AVAudioFormat, input: [AsyncStream<AnalyzerInput>.Continuation], level: @escaping (Result<Int, CaptionError>) -> Void) {
         self.format = format
         self.input = input
         self.level = level
@@ -82,11 +137,12 @@ final class SpeechFeed: NSObject, SCStreamOutput {
                 lastLevel = now
             }
             let out = try convert(pcm)
-            if out.frameLength > 0, case .dropped = input.yield(AnalyzerInput(buffer: out)) {
-                throw CaptionError.lag
+            guard out.frameLength > 0 else { return }
+            for sink in input {
+                if case .dropped = sink.yield(AnalyzerInput(buffer: out)) { throw CaptionError.lag }
             }
         } catch {
-            input.finish()
+            input.forEach { $0.finish() }
             level(.failure(error as? CaptionError ?? .conversion))
         }
     }
@@ -94,7 +150,7 @@ final class SpeechFeed: NSObject, SCStreamOutput {
 
 extension HUD {
     @objc func language(_ sender: NSMenuItem) {
-        localeID = sender.tag == 0 ? "en-US" : "es-MX"
+        localeID = ["Auto", "en-US", "es-MX"][sender.tag]
         for option in languages { option.state = option === sender ? .on : .off }
     }
 
@@ -104,19 +160,42 @@ extension HUD {
         audioItem.isEnabled = true
         setup = Task { @MainActor in
             do {
-                guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: localeID)) else { throw CaptionError.unavailable }
-                let speech = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
-                if let request = try await AssetInventory.assetInstallationRequest(supporting: [speech]) {
-                    guard stream === source else { return }
-                    caption.stringValue = "Downloading speech model…"
-                    try await request.downloadAndInstall()
+                var decoders = [(String, SpeechTranscriber)]()
+                for id in localeID == "Auto" ? ["en-US", "es-MX"] : [localeID] {
+                    guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: id)) else { throw CaptionError.unavailable }
+                    let speech = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [.transcriptionConfidence])
+                    if let request = try await AssetInventory.assetInstallationRequest(supporting: [speech]) {
+                        guard stream === source else { return }
+                        caption.stringValue = "Downloading speech model • " + id
+                        try await request.downloadAndInstall()
+                    }
+                    decoders.append((String(id.prefix(2)), speech))
                 }
-                guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [speech]) else { throw CaptionError.unavailable }
+                guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: decoders.map { $0.1 }) else { throw CaptionError.unavailable }
+                var sinks = [AsyncStream<AnalyzerInput>.Continuation]()
+                for (language, speech) in decoders {
+                    guard stream === source else { return }
+                    let engine = SpeechAnalyzer(modules: [speech])
+                    analyzers.append(engine)
+                    let (sequence, sink) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingOldest(300))
+                    sinks.append(sink)
+                    results.append(Task { @MainActor in
+                        do {
+                            for try await result in speech.results {
+                                guard stream === source else { return }
+                                let scores = result.text.runs.compactMap { $0.transcriptionConfidence }.map { Double($0) }
+                                let score = scores.reduce(0, +) / Double(max(1, scores.count))
+                                receive(Phrase(start: result.range.start.seconds, end: result.range.end.seconds,
+                                    language: language, words: String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines),
+                                    confidence: score, final: result.isFinal))
+                            }
+                            if stream === source { fail(source, CaptionError.unavailable) }
+                        } catch { fail(source, error) }
+                    })
+                    try await engine.start(inputSequence: sequence)
+                }
                 guard stream === source else { return }
-                let engine = SpeechAnalyzer(modules: [speech])
-                analyzer = engine
-                let (sequence, sink) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingOldest(300))
-                let output = SpeechFeed(format: format, input: sink) { [weak self, weak source] result in
+                let output = SpeechFeed(format: format, input: sinks) { [weak self, weak source] result in
                     DispatchQueue.main.async {
                         guard let self, let source, self.stream === source else { return }
                         switch result {
@@ -128,25 +207,13 @@ extension HUD {
                 }
                 feed = output
                 try source.addStreamOutput(output, type: .audio, sampleHandlerQueue: queue)
-                results = Task { @MainActor in
-                    do {
-                        for try await result in speech.results {
-                            guard stream === source else { return }
-                            transcript.receive(String(result.text.characters), final: result.isFinal)
-                            updateCaption()
-                        }
-                        if stream === source { fail(source, CaptionError.unavailable) }
-                    } catch { fail(source, error) }
-                }
-                try await engine.start(inputSequence: sequence)
-                guard stream === source else { return }
                 audioItem.isEnabled = false
                 preparing = false
                 try await source.startCapture()
                 guard stream === source else { return }
                 audioItem.title = "Stop audio"
                 audioItem.isEnabled = true
-                if transcript.text.isEmpty { caption.stringValue = "Listening…" }
+                if timeline.phrases.isEmpty { caption.stringValue = "Listening…" }
             } catch { fail(source, error) }
         }
     }
@@ -158,7 +225,14 @@ extension HUD {
     }
 
     func updateCaption() {
-        let words = transcript.text
+        guard let last = timeline.phrases.last else { return }
+        direction.stringValue = localeID + "   /   " + last.language.uppercased() + " → " + last.target.uppercased()
+        let recent = timeline.phrases.suffix(compact ? 1 : 3)
+        fit(recent.map { $0.words }.joined(separator: "  •  "), into: caption)
+        fit(recent.map { $0.translated ?? "…" }.joined(separator: "  •  "), into: translation)
+    }
+
+    func fit(_ words: String, into caption: NSTextField) {
         guard !words.isEmpty else { return }
         let bounds = caption.bounds
         let attributes: [NSAttributedString.Key: Any] = [.font: caption.font!]
@@ -211,14 +285,19 @@ extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
         stream = nil
         preparing = false
         setup?.cancel()
-        results?.cancel()
+        results.forEach { $0.cancel() }
         setup = nil
-        results = nil
-        feed?.input.finish()
+        results.removeAll()
+        feed?.input.forEach { $0.finish() }
         feed = nil
-        if let old = analyzer { Task { await old.cancelAndFinishNow() } }
-        analyzer = nil
-        transcript = Transcript()
+        for old in analyzers { Task { await old.cancelAndFinishNow() } }
+        analyzers.removeAll()
+        jobs.values.forEach { $0.cancel() }
+        jobs.removeAll()
+        sessions.removeAll()
+        timeline = Timeline()
+        translation.stringValue = ""
+        direction.stringValue = ""
         caption.stringValue = ""
         languages.forEach { $0.isEnabled = true }
         SCContentSharingPicker.shared.isActive = false
@@ -278,14 +357,18 @@ class HUD: NSObject {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var pairs = [Pair]()
     let queue = DispatchQueue(label: "audio")
-    var localeID = "en-US"
+    var localeID = "Auto"
     var languages = [NSMenuItem]()
     var preparing = false
     var setup: Task<Void, Never>?
-    var results: Task<Void, Never>?
+    var results = [Task<Void, Never>]()
     var feed: SpeechFeed?
-    var analyzer: SpeechAnalyzer?
-    var transcript = Transcript()
+    var analyzers = [SpeechAnalyzer]()
+    var timeline = Timeline()
+    var jobs = [UUID: Task<Void, Never>]()
+    var sessions = [String: TranslationSession]()
+    let direction = NSTextField(labelWithString: "")
+    let translation = NSTextField(wrappingLabelWithString: "")
     let caption = NSTextField(wrappingLabelWithString: "")
     var stream: SCStream?
     let meter = NSTextField(labelWithString: "")
@@ -307,7 +390,7 @@ class HUD: NSObject {
         menu.autoenablesItems = false
         audioItem.target = self
         menu.addItem(audioItem)
-        for (index, title) in ["English", "Español"].enumerated() {
+        for (index, title) in ["Auto • English ⇄ Español", "English → Español", "Español → English"].enumerated() {
             let option = menu.addItem(withTitle: title, action: #selector(language(_:)), keyEquivalent: "")
             option.tag = index
             option.target = self
@@ -360,15 +443,22 @@ class HUD: NSObject {
             view.addSubview(field)
         }
         if stream != nil {
-            label("LIVE TRANSCRIPT   /   " + localeID, 20, h-36, .systemMint, header: true)
+            direction.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
+            direction.textColor = .systemMint
+            direction.stringValue = "ORIGINAL   /   " + localeID
+            direction.frame = NSRect(x: 20, y: h-36, width: w/2-36, height: 20)
+            view.addSubview(direction)
+            label("TRANSLATION", w/2+12, h-36, .systemMint, header: true)
             meter.textColor = .white
             meter.alignment = .right
-            meter.frame = NSRect(x: w/2, y: h-36, width: w/2-20, height: 22)
+            meter.frame = NSRect(x: w-200, y: h-36, width: 180, height: 22)
             view.addSubview(meter)
-            caption.font = .systemFont(ofSize: 19, weight: .medium)
-            caption.textColor = .white
-            caption.frame = NSRect(x: 18, y: 10, width: w-36, height: h-52)
-            view.addSubview(caption)
+            for (field, x) in [(caption, CGFloat(18)), (translation, w/2+10)] {
+                field.font = .systemFont(ofSize: 18, weight: .medium)
+                field.textColor = .white
+                field.frame = NSRect(x: x, y: 10, width: w/2-30, height: h-52)
+                view.addSubview(field)
+            }
             updateCaption()
             return
         }
