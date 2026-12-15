@@ -76,8 +76,11 @@ precondition(review.warnings == ["speech","negation"])
 review.setTranslation("Sin dolor")
 precondition(review.warnings == ["speech"])
 review.hasScore = false
+precondition(review.warnings.isEmpty)
+review.setTranslation("Dolor")
+precondition(review.warnings == ["negation"])
 review.setTranslation(nil)
-precondition(review.warnings == ["unscored","translation unavailable"])
+precondition(review.warnings == ["translation unavailable"])
 let strong = candidate(0,1,"es","Hola",0.95)
 precondition(strong.warnings.isEmpty)
 
