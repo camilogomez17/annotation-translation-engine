@@ -24,7 +24,7 @@ Auto mode runs two speech analyzers and compares confidence for overlapping segm
 
 Orange **Check** labels appear in the live header and remain on history rows. Choose **Next phrase to check** in the menu bar to cycle through flagged rows. The latest draft can change as speech continues.
 
-- **Speech** means the average speech recognition score or a scored text segment fell below 0.70. This threshold is a heuristic. It is not a probability of correctness. Uncertain segments are listed under the original. **Unscored** means the recognizer returned no scores.
+- **Speech** means the average speech recognition score fell below 0.70. This threshold is a heuristic. It is not a probability of correctness. **Unscored** means the recognizer returned no scores.
 - **Numbers** compares written digits in sequence, including repeated values. **Units** checks recognized units attached to digits, including common English and Spanish dosage and time units.
 - **Negation** means only one side contains a recognized negative expression.
 - **Translation unavailable** means the translation failed, was empty or was interrupted.
