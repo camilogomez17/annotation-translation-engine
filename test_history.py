@@ -78,9 +78,8 @@ precondition(review.warnings == ["speech"])
 review.hasScore = false
 review.setTranslation(nil)
 precondition(review.warnings == ["unscored","translation unavailable"])
-var strong = candidate(0,1,"es","Hola",0.95)
-strong.uncertain = ["Hola"]
-precondition(strong.warnings == ["speech"])
+let strong = candidate(0,1,"es","Hola",0.95)
+precondition(strong.warnings.isEmpty)
 
 """
         with tempfile.TemporaryDirectory() as folder:
