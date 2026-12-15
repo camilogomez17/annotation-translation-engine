@@ -1,5 +1,6 @@
 """Play a bilingual demo through the native Mac overlay."""
 import json
+import os
 import subprocess
 from collections import deque
 from pathlib import Path
@@ -26,8 +27,10 @@ class Conversation:
 
 def main():
     executable = ROOT / "HUD"
-    subprocess.run(["/usr/bin/swiftc", str(ROOT / "Overlay.swift"),
-                    "-o", str(executable)], check=True)
+    source = ROOT / "Overlay.swift"
+    if (not os.access(executable, os.X_OK)
+            or executable.stat().st_mtime_ns <= source.stat().st_mtime_ns):
+        subprocess.run(["/usr/bin/swiftc", str(source), "-o", str(executable)], check=True)
     with subprocess.Popen([str(executable)], stdin=subprocess.PIPE,
                           encoding="utf-8") as panel:
         try:
