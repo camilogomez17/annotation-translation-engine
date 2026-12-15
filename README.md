@@ -6,7 +6,7 @@ Live captions for one application's audio on macOS Tahoe 26. Requires Python 3, 
 python3 main.py
 ```
 
-Keep Terminal open. Python builds the Swift overlay and feeds it a scripted bilingual demo while idle.
+Keep Terminal open. Python builds the Swift overlay when missing or outdated and feeds it a scripted bilingual demo while idle.
 
 ## Live translation
 
@@ -28,7 +28,15 @@ Yellow highlights flag possible names, addresses, dates, numbers and numeric dos
 
 Click a row to focus the overlay before using Option shortcuts. Up and Down step through phrases, Space toggles follow, L returns to live, B bookmarks, F searches and Delete ends and clears the call. While editing the search field, click a row to resume shortcuts. Menu commands also work in click-through mode.
 
-**Reset call — stop and clear** sits directly below the audio selector. It stops capture and clears the entire active history, bookmarks, search and pending translations. Stop audio has the same effect. Select the audio source again for the next call. If stopping fails, quit the overlay.
+**Reset call — stop and clear** sits directly below the audio selector. It stops capture and clears the entire active history, bookmarks, search and pending translations. Stop audio has the same effect. Select the audio source again for the next call. Reset discards the local history before macOS confirms the stop. If macOS reports a stop failure, use Retry stop or quit immediately. The overlay blocks new capture while waiting for confirmation.
+
+## Interruptions and timing
+
+If recognition or capture fails, existing captions remain in memory for review. Choose **Resume same call…** and reselect the source to continue. Timestamps resume at the last recognized endpoint, excluding the interruption. Speech during the gap cannot be restored. Use **Reset call** before switching calls. Quitting loses history.
+
+Auto compares confidence only for closely aligned competing speech spans. Short responses require a larger confidence difference to switch language. A shorter result nested in a finalized sentence cannot erase it. Revisions of final wording appear as **Earlier** in the original column and remain searchable. Drafts can still change. Differently segmented speech may produce duplicate lines.
+
+The history pane uses a moving window of up to 32 rows. The entire active call remains searchable. Speech lag estimates the gap between the latest sampled audio position and the speech result endpoint. Last translation measures the latest successful translation request. Both values exclude some pipeline delays. Neither measures end-to-end latency.
 
 ## Controls and privacy
 
