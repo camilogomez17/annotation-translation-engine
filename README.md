@@ -8,15 +8,17 @@ python3 main.py
 
 Keep Terminal open. Python builds the Swift overlay and feeds it a scripted bilingual demo while idle.
 
-## Live transcript
+## Live translation
+
+Download English and Spanish in **System Settings → General → Language & Region → Translation Languages**. These offline translation packs are separate from speech recognition models. If translation fails, the original captions remain available.
 
 1. Play a non-sensitive spoken clip in a dedicated application. The picker selects an entire application, potentially including other tabs.
-2. Open **EN ⇄ ES** in the menu bar and select **English** (US) or **Español** (Mexico).
+2. Open **EN ⇄ ES** in the menu bar and leave **Auto** selected or lock the source to English (US) or Spanish (Mexico).
 3. Choose **Choose app for audio…** and select the playback application. Allow macOS capture access if prompted. The first use of each language may require an internet connection for Apple's speech model download. Start playback again once the overlay says **Listening…**.
-4. Watch the level indicator and rolling transcript. Partial captions can change as speech continues. If the meter stays quiet, verify playback and the selected app.
+4. Read the original on the left and its translation on the right. A dot sequence indicates a pending translation. Partial captions can change as speech continues. If the meter stays quiet, verify playback and the selected app.
 5. Use **● AUDIO → Stop audio** to clear captions and return to the demo. Stop before changing language. Hiding the window keeps capture running.
 
-Live mode transcribes one language at a time. Translation is only demonstrated by scripted examples. Verify names, numbers and meaning against the speaker. Only use authorized audio.
+Auto mode runs two speech analyzers and compares confidence for overlapping segments. It can pick the wrong language or lose words when segments differ, particularly for brief replies, mixed speech or overlapping voices. Manual mode uses one analyzer. Apple Translation translates each selected phrase locally into the opposite language. Verify names, numbers and meaning against the speaker. Only use authorized audio.
 
 ## Controls and privacy
 
