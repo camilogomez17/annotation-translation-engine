@@ -20,16 +20,23 @@ Download English and Spanish in **System Settings → General → Language & Reg
 
 Auto mode runs two speech analyzers and compares confidence for overlapping segments. It can pick the wrong language or lose words when segments differ, particularly for brief replies, mixed speech or overlapping voices. Manual mode uses one analyzer. Apple Translation translates each selected phrase locally into the opposite language. Verify names, numbers and meaning against the speaker. Only use authorized audio.
 
-## Reviewing speech and translation warnings
+## Resizing the overlay
+
+Turn off click-through and drag an edge or corner. Expanded calls resize in both directions. The demo, ready screen and compact strip resize horizontally. The overlay remembers the width and expanded call height until quit.
+
+## Medication translation
+
+After Apple Translation, the local glossary normalizes 18 generic names in English and Spanish, including paracetamol as an alias for acetaminophen. It matches whole words and ignores case and accents. If the recognized medications or their occurrence counts differ, the app keeps Apple's wording and flags **medication**. It cannot verify a dose, identify an unknown drug or correct a misheard name. Confirm medications with the speaker.
+
+## Reviewing translation warnings
 
 Orange **Check** labels appear in the live header and remain on history rows. Choose **Next phrase to check** in the menu bar to cycle through flagged rows. The latest draft can change as speech continues.
 
-- **Speech** means the average speech recognition score fell below 0.70. This threshold is a heuristic. It is not a probability of correctness. Missing scores do not trigger a speech warning.
 - **Numbers** compares written digits in sequence, including repeated values. **Units** checks recognized units attached to digits, including common English and Spanish dosage and time units.
 - **Negation** means only one side contains a recognized negative expression.
 - **Translation unavailable** means the translation failed, was empty or was interrupted.
 
-These checks never rewrite the transcript or the translation. They can miss spoken number words, negation scope, unit conversions and mistakes present on both sides. Reordered dates and different number formatting can trigger false alarms. Compare with the speaker and ask for clarification when necessary. An unflagged line can still be wrong.
+The number, unit and negation checks leave the text unchanged. They can miss spoken number words, negation scope, unit conversions and mistakes present on both sides. Reordered dates and different number formatting can trigger false alarms. Compare with the speaker and ask for clarification when necessary. An unflagged line can still be wrong.
 
 ## Reviewing a call
 

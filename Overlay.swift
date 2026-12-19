@@ -283,22 +283,64 @@ struct Phrase {
     let final: Bool
     var translated: String?
     var target: String { language == "en" ? "es" : "en" }
-    static let threshold = 0.70
-    var hasScore = true
-    private(set) var checks = [String]()
-    var warnings: [String] {
-        var tags = checks
-        if hasScore && confidence < Self.threshold { tags.insert("speech", at: 0) }
-        return tags
-    }
+    private(set) var warnings = [String]()
     mutating func setTranslation(_ text: String?, failure: String = "Translation unavailable. Check offline English and Spanish downloads.") {
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             translated = failure
-            checks = ["translation unavailable"]
+            warnings = ["translation unavailable"]
             return
         }
-        translated = text
-        checks = Comparison.flags(words, text)
+        let result = MedicationGlossary.translate(words, output: text, target: target)
+        translated = result.text
+        warnings = Comparison.flags(words, result.text)
+        if result.mismatch { warnings.append("medication") }
+    }
+}
+
+// Normalize only whole drug names confirmed by the source. Never guess a missing drug.
+enum MedicationGlossary {
+    static let names = [
+        "acetaminophen": "acetaminofén", "amoxicillin": "amoxicilina",
+        "aspirin": "aspirina", "atorvastatin": "atorvastatina",
+        "azithromycin": "azitromicina", "cetirizine": "cetirizina",
+        "gabapentin": "gabapentina", "ibuprofen": "ibuprofeno",
+        "insulin": "insulina", "levothyroxine": "levotiroxina",
+        "loratadine": "loratadina", "losartan": "losartán",
+        "metformin": "metformina", "naproxen": "naproxeno",
+        "omeprazole": "omeprazol", "prednisone": "prednisona",
+        "sertraline": "sertralina", "warfarin": "warfarina"
+    ]
+    private static func key(_ name: String) -> String {
+        name.lowercased().folding(options: .diacriticInsensitive, locale: nil)
+    }
+    private static let english: [String:String] = {
+        var table = ["paracetamol":"acetaminophen"]
+        for (en, es) in names {
+            table[key(en)] = en
+            table[key(es)] = en
+        }
+        return table
+    }()
+    private static let word = try! NSRegularExpression(pattern: #"\b\p{L}+\b"#)
+    private static func matches(_ text: String) -> [(NSRange,String)] {
+        let string = text as NSString
+        return word.matches(in: text, range: NSRange(location:0, length:string.length)).compactMap { match in
+            english[key(string.substring(with:match.range))].map { (match.range, $0) }
+        }
+    }
+    static func translate(_ source: String, output: String, target: String) -> (text:String, mismatch:Bool) {
+        let original = matches(source)
+        let translated = matches(output)
+        guard original.map({ $0.1 }).sorted() == translated.map({ $0.1 }).sorted() else {
+            return (output, true)
+        }
+        let result = NSMutableString(string:output)
+        for (range, en) in translated.reversed() {
+            var name = target == "es" ? names[en]! : en
+            if result.substring(with:range).first?.isUppercase == true { name = name.capitalized }
+            result.replaceCharacters(in:range, with:name)
+        }
+        return (result as String, false)
     }
 }
 
@@ -582,7 +624,7 @@ extension HUD {
                                 let score = scores.reduce(0, +) / Double(max(1, scores.count))
                                 receive(Phrase(start: offset + result.range.start.seconds, end: offset + result.range.end.seconds,
                                     language: language, words: String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines),
-                                    confidence: score, final: result.isFinal, hasScore:!scores.isEmpty))
+                                    confidence: score, final: result.isFinal))
                             }
                             if stream === source { fail(source, CaptionError.unavailable) }
                         } catch { fail(source, error) }
@@ -661,6 +703,12 @@ extension HUD {
 
 
 final class DragSurface: NSView {
+    var onResize: ((NSSize) -> Void)?
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        onResize?(bounds.size)
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let hit = super.hitTest(point)
         if hit is NSButton || hit is NSScrollView || hit?.enclosingScrollView != nil || (hit as? NSTextField)?.isEditable == true || hit is NSTextView { return hit }
@@ -787,7 +835,7 @@ class HUD: NSObject {
     var anchor: Double?
     let search = NSTextField()
     let follow = NSButton()
-    let panel = HistoryPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let panel = HistoryPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel, .resizable], backing: .buffered, defer: false)
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var pairs = [Pair]()
     let queue = DispatchQueue(label: "audio")
@@ -893,59 +941,77 @@ class HUD: NSObject {
         panel.setFrameOrigin(NSPoint(x: screen.midX - panel.frame.width/2, y: screen.minY + 24))
     }
 
+    private var preferredWidth: CGFloat = 880
+    private var expandedHeight: CGFloat = 340
+
     func render() {
-        let w = min(880, (NSScreen.main?.visibleFrame.width ?? 900) - 32)
-        let h: CGFloat = compact || (hasCaptured && !showingCall) ? 112 : (showingCall ? 340 : 218)
+        let screen = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:900,height:600)
+        let expanded = showingCall && !compact
+        let w = min(preferredWidth, screen.width - 16)
+        let h: CGFloat = expanded ? min(expandedHeight, screen.height) :
+            (compact || hasCaptured ? 112 : 218)
         let origin = panel.frame.origin
-        panel.setContentSize(NSSize(width: w, height: h))
-        if let screen = panel.screen?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x:origin.x,y:max(screen.minY,min(origin.y,screen.maxY-h))))
-        }
+        (panel.contentView as? DragSurface)?.onResize = nil
+        panel.maxSize = NSSize(width: 10000, height: expanded ? 10000 : h)
+        panel.minSize = NSSize(width: min(560, w), height: expanded ? min(240,h) : h)
+        panel.setFrame(NSRect(x:max(screen.minX,min(origin.x,screen.maxX-w)),
+                              y:max(screen.minY,min(origin.y,screen.maxY-h)),
+                              width:w,height:h), display:true)
         let view = DragSurface(frame: NSRect(x: 0, y: 0, width: w, height: h))
         view.wantsLayer = true
         view.layer?.cornerRadius = 16
         view.layer?.backgroundColor = NSColor(white: 0.055, alpha: opacity).cgColor
         panel.contentView = view
+        view.onResize = { [weak self] size in
+            self?.preferredWidth = size.width
+        }
         func label(_ text: String, _ x: CGFloat, _ y: CGFloat, _ color: NSColor, header: Bool = false) {
             let field = NSTextField(wrappingLabelWithString: text)
             field.font = header ? .monospacedSystemFont(ofSize: 12, weight: .semibold) : .systemFont(ofSize: 17, weight: .medium)
             field.textColor = color
             field.frame = NSRect(x: x, y: y, width: w/2 - 36, height: header ? 20 : 46)
+            field.autoresizingMask = x > w/2 ? [.minXMargin, .width] : [.width, .maxXMargin]
             view.addSubview(field)
         }
         if showingCall {
-            if !compact {
-                history.frame = NSRect(x: 14,y: 116,width: w-28,height: h-164)
-                view.addSubview(history)
-                search.frame = NSRect(x: 18,y:h-37,width: min(220,w*0.32),height: 24)
-                view.addSubview(search)
-                follow.frame = NSRect(x:w-188,y:h-40,width:170,height:30)
-                view.addSubview(follow)
-                let star = NSButton(title:"★ Bookmark",target:self,action:#selector(bookmark))
-                star.frame = NSRect(x: w/2-68,y:h-40,width:136,height:30)
-                view.addSubview(star)
+            let star = NSButton(title:"★ Bookmark",target:self,action:#selector(bookmark))
+            if expanded {
+                for control in [history, search, follow, star] as [NSView] { view.addSubview(control) }
             }
             direction.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
             direction.textColor = .systemMint
             direction.stringValue = "ORIGINAL   /   " + localeID
-            direction.frame = NSRect(x: 20, y: 76, width: w/2-36, height: 20)
-            view.addSubview(direction)
             verification.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
-            verification.frame = NSRect(x:w/2+12,y:76,width:w/2-36,height:20)
             verification.stringValue = "TRANSLATION"
             verification.textColor = .systemMint
-            view.addSubview(verification)
+            verification.lineBreakMode = .byTruncatingTail
             meter.textColor = .white
             meter.alignment = .right
-            meter.frame = NSRect(x: w-200, y: 76, width: 180, height: 22)
-            view.addSubview(meter)
-            for (field, x) in [(caption, CGFloat(18)), (translation, w/2+10)] {
+            for field in [caption, translation] {
                 field.font = .systemFont(ofSize: 18, weight: .medium)
                 field.textColor = .white
-                field.frame = NSRect(x: x, y: 10, width: w/2-30, height: 60)
-                view.addSubview(field)
             }
-            updateCaption()
+            for field in [direction, verification, meter, caption, translation] { view.addSubview(field) }
+            view.onResize = { [weak self] size in
+                guard let self else { return }
+                let w = size.width, h = size.height
+                self.preferredWidth = w
+                if expanded {
+                    self.expandedHeight = h
+                    self.history.frame = NSRect(x:14,y:116,width:w-28,height:h-164)
+                    self.search.frame = NSRect(x:18,y:h-37,width:min(220,w/2-104),height:24)
+                    self.follow.frame = NSRect(x:w-188,y:h-40,width:170,height:30)
+                    star.frame = NSRect(x:w/2-68,y:h-40,width:136,height:30)
+                }
+                self.direction.frame = NSRect(x:20,y:76,width:w/2-36,height:20)
+                self.verification.frame = NSRect(x:w/2+12,y:76,width:w/2-36,height:20)
+                let meterWidth = min(180,w/2-140)
+                self.meter.frame = NSRect(x:w-meterWidth-20,y:76,width:meterWidth,height:22)
+                self.caption.frame = NSRect(x:18,y:10,width:w/2-30,height:60)
+                self.translation.frame = NSRect(x:w/2+10,y:10,width:w/2-30,height:60)
+                self.updateCaption()
+            }
+            view.onResize?(view.bounds.size)
             return
         }
         if hasCaptured {
