@@ -22,7 +22,7 @@ Auto mode runs two speech analyzers and compares confidence for overlapping segm
 
 ## Resizing the overlay
 
-Turn off click-through and drag an edge or corner. Expanded calls resize in both directions. The demo, ready screen and compact strip resize horizontally. The overlay remembers the width and expanded call height until quit.
+Turn off click-through and drag an edge or corner. Drag the top or bottom edge to change height, either side to change width, or any corner to change both. Extra height shows more history in expanded calls and more caption lines in compact calls. The overlay remembers the width and separate heights for expanded calls, the compact/ready strip and the expanded demo until quit.
 
 ## Medication translation
 

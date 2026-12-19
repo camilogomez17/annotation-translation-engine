@@ -707,15 +707,68 @@ final class DragSurface: NSView {
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         super.resizeSubviews(withOldSize: oldSize)
         onResize?(bounds.size)
+        window?.invalidateCursorRects(for:self)
     }
 
+    // Extend the native border inward so rounded corners are easy to grab.
+    private var handles: [(NSRect, NSCursor.FrameResizePosition)] {
+        let w = bounds.width, h = bounds.height
+        let c: CGFloat = 16
+        return [
+            (NSRect(x:0,y:0,width:c,height:c), .bottomLeft),
+            (NSRect(x:w-c,y:0,width:c,height:c), .bottomRight),
+            (NSRect(x:0,y:h-c,width:c,height:c), .topLeft),
+            (NSRect(x:w-c,y:h-c,width:c,height:c), .topRight),
+            (NSRect(x:c,y:0,width:w-2*c,height:9), .bottom),
+            (NSRect(x:c,y:h-9,width:w-2*c,height:9), .top),
+            (NSRect(x:0,y:c,width:9,height:h-2*c), .left),
+            (NSRect(x:w-9,y:c,width:9,height:h-2*c), .right)
+        ]
+    }
+    static func resized(_ initial: NSRect, _ edge: NSCursor.FrameResizePosition,
+                        _ dx: CGFloat, _ dy: CGFloat, _ minimum: NSSize) -> NSRect {
+        let left = edge == .left || edge == .topLeft || edge == .bottomLeft
+        let bottom = edge == .bottom || edge == .bottomLeft || edge == .bottomRight
+        var frame = initial
+        if edge != .top && edge != .bottom {
+            frame.size.width = max(minimum.width, initial.width + (left ? -dx : dx))
+            if left { frame.origin.x = initial.maxX-frame.width }
+        }
+        if edge != .left && edge != .right {
+            frame.size.height = max(minimum.height, initial.height + (bottom ? -dy : dy))
+            if bottom { frame.origin.y = initial.maxY-frame.height }
+        }
+        return frame
+    }
+    override func resetCursorRects() {
+        for (rect, position) in handles {
+            addCursorRect(rect, cursor: .frameResize(position: position, directions: .all))
+        }
+    }
+    override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        window.makeKey()
+        let point = convert(event.locationInWindow, from:nil)
+        guard let (_, edge) = handles.first(where: { $0.0.contains(point) }) else {
+            window.performDrag(with:event)
+            return
+        }
+        let initial = window.frame
+        let start = window.convertPoint(toScreen:event.locationInWindow)
+        while let drag = window.nextEvent(matching:[.leftMouseDragged, .leftMouseUp]) {
+            if drag.type == .leftMouseUp { break }
+            let current = window.convertPoint(toScreen:drag.locationInWindow)
+            let frame = Self.resized(initial, edge, current.x-start.x, current.y-start.y, window.minSize)
+            window.setFrame(frame, display:true)
+        }
+    }
     override func hitTest(_ point: NSPoint) -> NSView? {
         let hit = super.hitTest(point)
         if hit is NSButton || hit is NSScrollView || hit?.enclosingScrollView != nil || (hit as? NSTextField)?.isEditable == true || hit is NSTextView { return hit }
         return self
     }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseDown(with event: NSEvent) { window?.makeKey(); window?.performDrag(with: event) }
+
 }
 
 extension HUD: SCContentSharingPickerObserver, SCStreamDelegate {
@@ -943,17 +996,19 @@ class HUD: NSObject {
 
     private var preferredWidth: CGFloat = 880
     private var expandedHeight: CGFloat = 340
+    private var stripHeight: CGFloat = 112
+    private var demoHeight: CGFloat = 218
 
     func render() {
         let screen = (panel.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x:0,y:0,width:900,height:600)
         let expanded = showingCall && !compact
         let w = min(preferredWidth, screen.width - 16)
-        let h: CGFloat = expanded ? min(expandedHeight, screen.height) :
-            (compact || hasCaptured ? 112 : 218)
+        let strip = compact || (!showingCall && hasCaptured)
+        let minimum: CGFloat = expanded ? 240 : (strip ? 112 : 218)
+        let h = min(screen.height, expanded ? expandedHeight : (strip ? stripHeight : demoHeight))
         let origin = panel.frame.origin
         (panel.contentView as? DragSurface)?.onResize = nil
-        panel.maxSize = NSSize(width: 10000, height: expanded ? 10000 : h)
-        panel.minSize = NSSize(width: min(560, w), height: expanded ? min(240,h) : h)
+        panel.minSize = NSSize(width: min(560, w), height: min(minimum,h))
         panel.setFrame(NSRect(x:max(screen.minX,min(origin.x,screen.maxX-w)),
                               y:max(screen.minY,min(origin.y,screen.maxY-h)),
                               width:w,height:h), display:true)
@@ -964,6 +1019,7 @@ class HUD: NSObject {
         panel.contentView = view
         view.onResize = { [weak self] size in
             self?.preferredWidth = size.width
+            if strip { self?.stripHeight = size.height } else { self?.demoHeight = size.height }
         }
         func label(_ text: String, _ x: CGFloat, _ y: CGFloat, _ color: NSColor, header: Bool = false) {
             let field = NSTextField(wrappingLabelWithString: text)
@@ -971,6 +1027,7 @@ class HUD: NSObject {
             field.textColor = color
             field.frame = NSRect(x: x, y: y, width: w/2 - 36, height: header ? 20 : 46)
             field.autoresizingMask = x > w/2 ? [.minXMargin, .width] : [.width, .maxXMargin]
+            field.autoresizingMask.insert(.minYMargin)
             view.addSubview(field)
         }
         if showingCall {
@@ -1003,12 +1060,14 @@ class HUD: NSObject {
                     self.follow.frame = NSRect(x:w-188,y:h-40,width:170,height:30)
                     star.frame = NSRect(x:w/2-68,y:h-40,width:136,height:30)
                 }
-                self.direction.frame = NSRect(x:20,y:76,width:w/2-36,height:20)
-                self.verification.frame = NSRect(x:w/2+12,y:76,width:w/2-36,height:20)
+                if !expanded { self.stripHeight = h }
+                let extra = expanded ? 0 : h-112
+                self.direction.frame = NSRect(x:20,y:76+extra,width:w/2-36,height:20)
+                self.verification.frame = NSRect(x:w/2+12,y:76+extra,width:w/2-36,height:20)
                 let meterWidth = min(180,w/2-140)
-                self.meter.frame = NSRect(x:w-meterWidth-20,y:76,width:meterWidth,height:22)
-                self.caption.frame = NSRect(x:18,y:10,width:w/2-30,height:60)
-                self.translation.frame = NSRect(x:w/2+10,y:10,width:w/2-30,height:60)
+                self.meter.frame = NSRect(x:w-meterWidth-20,y:76+extra,width:meterWidth,height:22)
+                self.caption.frame = NSRect(x:18,y:10,width:w/2-30,height:60+extra)
+                self.translation.frame = NSRect(x:w/2+10,y:10,width:w/2-30,height:60+extra)
                 self.updateCaption()
             }
             view.onResize?(view.bounds.size)
